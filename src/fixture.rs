@@ -1,0 +1,147 @@
+use crate::{engine::*, project::*, provider::*, *};
+use serde_json::json;
+pub fn reply(a: &Account, prompt: &str, resume: &str) -> Result<Answer> {
+    let value = if prompt.starts_with("Independent checker") {
+        ensure!(resume.is_empty(), "checker reused an author session");
+        if prompt.contains("unverified draft") {
+            json!({"verdict":"FAIL","observed":"test required"})
+        } else {
+            json!({"verdict":"PASS","observed":"fixture checked"})
+        }
+    } else if prompt.contains("sole orchestrator") {
+        if prompt.contains("follow up") {
+            ensure!(resume == "session-primary", "missing native resume");
+            json!({"summary":"continue","tasks":[{"id":"edit","title":"edit","priority":3,"instruction":"continue","needs":[],"check":"updated","account":"primary"}]})
+        } else {
+            json!({"summary":"fork","tasks":[
+ {"id":"edit","title":"edit","priority":3,"instruction":"create","needs":[],"check":"file","account":"worker"},
+ {"id":"audit","title":"audit","priority":2,"instruction":"analyze","needs":[],"check":"report","account":"primary"},
+ {"id":"join","title":"join","priority":1,"instruction":"combine","needs":["edit","audit"],"check":"summary","account":"worker"}]})
+        }
+    } else if prompt.contains("Assignment: create") {
+        if prompt.contains("Repair this") {
+            json!({"summary":"verified result","edits":[{"path":"hello.txt","find":"","replace":"hello\n"}]})
+        } else {
+            json!({"summary":"unverified draft"})
+        }
+    } else if prompt.contains("Assignment: continue") {
+        ensure!(
+            a.id == "worker" && resume == "session-worker",
+            "wrong routing"
+        );
+        json!({"summary":"continued","edits":[{"path":"hello.txt","find":"hello","replace":"hi"}]})
+    } else {
+        if prompt.contains("Assignment: combine") {
+            ensure!(
+                prompt.contains("verified result") && prompt.contains("other result"),
+                "bad handoff"
+            )
+        }
+        json!({"summary":"other result"})
+    };
+    Ok(Answer {
+        text: value.to_string(),
+        model: "fixture".into(),
+        input: 5,
+        output: 3,
+        session: format!("session-{}", a.id),
+    })
+}
+
+#[test]
+fn fork_check_repair_join_resume() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+    let root = base.join("src");
+    fs::create_dir(&root)?;
+    git(&root, &["init"])?;
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    )?;
+    let team = ["primary", "worker"].map(|id| Account {
+        kind: "fixture".into(),
+        id: id.into(),
+        online: true,
+        ..Default::default()
+    });
+    let mut req = Request {
+        goal: "do work".into(),
+        mode: "code".into(),
+        accounts: vec!["primary".into(), "worker".into()],
+        suite: "diff".into(),
+        ..Default::default()
+    };
+    let run = |id: &str, r: &Request| -> Result<()> {
+        let d = base.join(id);
+        fs::create_dir(&d)?;
+        execute(
+            &root,
+            r,
+            &team,
+            Journal::new(d, Arc::new(|_| {})),
+            &AtomicBool::new(false),
+        )
+    };
+    run("100", &req)?;
+    let rows = events(&base.join("100"));
+    assert_eq!(rows.iter().filter(|e| e["tag"] == "retry").count(), 1);
+    assert_eq!(rows.iter().filter(|e| e["tag"] == "pass").count(), 3);
+    assert_eq!(rows.last().unwrap()["tag"], "complete");
+    assert_eq!(
+        fs::read_to_string(base.join("100/work/hello.txt"))?,
+        "hello\n"
+    );
+    assert!(!root.join("hello.txt").exists());
+    req.parent = "100".into();
+    req.goal = "follow up".into();
+    req.lead = "worker".into();
+    run("101", &req)?;
+    assert_eq!(fs::read_to_string(base.join("100/work/hello.txt"))?, "hi\n");
+    assert!(run("102", &req).is_err());
+    req.parent = "101".into();
+    save(&base.join("101/push.json"), &json!({"outcome":"unknown"}))?;
+    assert!(run("103", &req).is_err());
+    Ok(())
+}
+
+#[test]
+fn limits_and_profile_isolation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut a = new(tmp.path(), "codex", "first", "")?;
+    let b = new(tmp.path(), "claude", "second", "")?;
+    assert_ne!(a.home, b.home);
+    assert_eq!(profiles(tmp.path()).len(), 2);
+    assert!(!a.ready());
+    a.online = true;
+    a.limits = json!({"primary":{"usedPercent":100}});
+    assert!(!a.ready());
+    a.limits = json!({"allowed":false});
+    assert!(!a.ready());
+    assert!(new(tmp.path(), "shell", "third", "").is_err());
+    Ok(())
+}
+#[test]
+#[ignore = "Requires installed provider binaries, with isolated empty homes"]
+fn signed_out_clis() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    for (kind, expected) in [
+        ("codex", "Please sign in with ChatGPT"),
+        ("claude", "Sign in with your Claude subscription"),
+    ] {
+        let mut a = new(tmp.path(), kind, "test", "")?;
+        let error = a.refresh(false).unwrap_err().to_string();
+        assert_eq!(error, expected, "{kind}");
+        assert!(!a.online);
+    }
+    Ok(())
+}

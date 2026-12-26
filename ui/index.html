@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:"
+    />
+    <title>Kivuno_Code</title>
+    <style>
+      /*TERMSTYLE*/
+      /*STYLE*/
+    </style>
+  </head>
+  <body>
+    <header>
+      <button data-do="side" title="Toggle sidebar" data-i="panel-left"></button
+      ><b class="logo"
+        ><svg viewBox="0 0 24 24">
+          <path d="M3 3h4v18H3zM9 11l7-8h5l-8 9 8 9h-5l-7-8z" /></svg
+        >Kivuno<span>_Code</span></b
+      >
+      <div class="grow"></div>
+      <div id="crumb"></div>
+      <div class="grow"></div>
+      <button title="Shortcuts" data-do="keys" data-i="keyboard"></button>
+      <button
+        title="Toggle full screen · F11"
+        data-do="full"
+        data-i="maximize"
+      ></button>
+      <button title="Close window" data-do="quit" data-i="x"></button>
+    </header>
+    <div id="shell">
+      <aside>
+        <div class="section">
+          WORKFLOW<button
+            data-do="new"
+            title="New window · Ctrl Shift N"
+            data-i="plus"
+          ></button>
+        </div>
+        <div id="project"></div>
+        <div class="section">
+          SESSIONS <small id="count"></small
+          ><button
+            data-do="terminal"
+            title="New terminal · Ctrl Shift T"
+            data-i="plus"
+          ></button>
+        </div>
+        <div id="sessions"></div>
+        <div class="section">
+          RECENT RUNS<button
+            data-do="records"
+            data-i="history"
+            title="Records"
+          ></button>
+        </div>
+        <div id="recent"></div>
+        <div class="bottom">
+          <button data-do="providers" data-i="cable">
+            a.i providers <small id="connected"></small>
+          </button>
+          <button data-do="records" data-i="list-checks">
+            Records & checks
+          </button>
+        </div>
+      </aside>
+      <main>
+        <nav id="tabs"></nav>
+        <div id="desk">
+          <section id="grid"></section>
+          <section id="lead">
+            <div class="bar">
+              <i data-i="bot"></i><b>Orchestrator</b>
+              <div class="grow"></div>
+              <span id="status"></span
+              ><button
+                title="Expand / restore"
+                data-do="expand"
+                data-i="maximize-2"
+              ></button>
+            </div>
+            <div id="conversation"></div>
+            <div id="compose">
+              <div id="target"></div>
+              <textarea
+                id="prompt"
+                rows="3"
+                maxlength="6500"
+                placeholder="Describe a goal or send a follow-up…"
+              ></textarea>
+              <div class="tools">
+                <select id="mode" title="Workflow type">
+                  <option value="code">Code</option>
+                  <option value="research">Research</option>
+                </select>
+                <select id="leader" title="Orchestrator">
+                  <option>Auto</option>
+                </select>
+                <div class="grow"></div>
+                <button
+                  data-do="run"
+                  id="send"
+                  title="Review and run · Ctrl Enter"
+                  data-i="arrow-up"
+                ></button>
+              </div>
+            </div>
+          </section>
+        </div>
+        <section id="detail" hidden></section>
+      </main>
+    </div>
+    <footer>
+      <i data-i="git-branch"></i><span id="branch"></span
+      ><span class="sep"></span><span id="summary"></span>
+      <div class="grow"></div>
+      <span id="totals"></span><span class="sep"></span><span id="clock"></span>
+    </footer>
+    <dialog id="modal"></dialog>
+    <div id="toast" hidden></div>
+    <script>
+      /*XTERM*/
+    </script>
+    <script>
+      /*FIT*/
+    </script>
+    <script>
+      /*ICONS*/
+    </script>
+    <script>
+      /*APP*/
+    </script>
+  </body>
+</html>

@@ -1,0 +1,21 @@
+[package]
+name = "kivuno"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tao = "0.34"
+wry = "0.53"
+portable-pty = "0.9"
+tempfile = "3"
+url = "2"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
