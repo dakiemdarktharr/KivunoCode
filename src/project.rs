@@ -1,4 +1,4 @@
-use crate::{command, now, save};
+use crate::{command, evidence::Receipt, save};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -6,10 +6,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::{Duration, Instant},
 };
 
 pub fn hash(bytes: &[u8]) -> String {
@@ -69,7 +65,7 @@ pub struct Edit {
     pub find: String,
     pub replace: String,
 }
-fn safe_path(root: &Path, name: &str) -> Result<PathBuf> {
+pub fn safe_path(root: &Path, name: &str) -> Result<PathBuf> {
     let mut current = root.to_path_buf();
     ensure!(!name.is_empty() && name.len() <= 220, "Invalid path length");
     for s in name.split('/') {
@@ -214,55 +210,41 @@ pub fn stage(root: &Path, seen: &Changes) -> Result<String> {
     );
     git(root, &["write-tree"])
 }
-pub fn check(root: &Path, kind: &str, stop: &AtomicBool, dir: &Path) -> Result<String> {
-    let mut cmd: Command = match kind {
-        "cargo" => {
-            let mut c = command("cargo");
-            c.args(["test", "--locked", "--offline"]);
-            c
-        }
-        "python" => {
-            let mut c = command("python");
-            c.args(["-B", "-m", "unittest", "discover", "-v"]);
-            c
-        }
-        "node" => {
-            let mut c = command("node");
-            c.arg("--test");
-            c
-        }
-        "diff" => {
-            git(root, &["diff", "--cached", "--check"])?;
-            return Ok("git diff --cached --check passed".into());
-        }
-        _ => bail!("Select a test suite"),
-    };
-    let log = dir.join(format!("check-{}.log", now()));
-    let f = fs::File::create(&log)?;
-    let mut child = cmd
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(f.try_clone()?)
-        .stderr(f)
-        .spawn()?;
-    let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if stop.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(600) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("Test stopped. Inspect subprocesses before retrying.")
-        }
-        thread::sleep(Duration::from_millis(150));
-    };
-    let log = fs::read(log)?;
-    let tail = String::from_utf8_lossy(&log[log.len().saturating_sub(4000)..]);
-    ensure!(status.success(), "Tests failed ({status})\n{tail}");
-    Ok(format!("{kind} · {status}\n{tail}"))
+/// Confirm that the working copy still is the staged `tree`. Untracked files can change a
+/// test result without being part of the tree, so they are rejected before tests run.
+pub fn settled(root: &Path, tree: &str, untracked: bool) -> Result<()> {
+    ensure!(
+        !tree.is_empty() && git(root, &["write-tree"])? == tree,
+        "Staged tree changed since checks"
+    );
+    let files = if untracked { "all" } else { "no" };
+    let status = git(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            &format!("--untracked-files={files}"),
+        ],
+    )?;
+    if let Some(line) = status.lines().find(|l| l.as_bytes().get(1) != Some(&b' ')) {
+        bail!(
+            "Working copy differs from tree {tree}: {}. Restore, remove or ignore it",
+            line.get(3..).unwrap_or(line)
+        );
+    }
+    Ok(())
 }
-pub fn publish(root: &Path, branch: &str, repo: &str, tree: &str, dir: &Path) -> Result<String> {
+/// Push the staged tree. Only a qualified functional receipt for that exact tree is accepted.
+pub fn publish(
+    root: &Path,
+    branch: &str,
+    repo: &str,
+    receipt: &Receipt,
+    dir: &Path,
+) -> Result<String> {
+    let tree = git(root, &["write-tree"])?;
+    receipt.qualify(&tree)?;
+    settled(root, &tree, false)?;
     ensure!(
         !repo.is_empty() && github(root).as_deref() == Some(repo),
         "GitHub origin changed"
@@ -270,10 +252,6 @@ pub fn publish(root: &Path, branch: &str, repo: &str, tree: &str, dir: &Path) ->
     ensure!(
         git(root, &["branch", "--show-current"])? == branch && branch.starts_with("kivuno/"),
         "Branch changed"
-    );
-    ensure!(
-        git(root, &["write-tree"])? == tree,
-        "Staged tree changed after checks"
     );
     git(root, &["commit", "-m", "Kivuno_Code verified workflow"])?;
     let sha = git(root, &["rev-parse", "HEAD"])?;
@@ -366,7 +344,7 @@ mod tests {
         .unwrap();
         assert!(!root.join("demo.txt").exists());
         assert!(!stage(&work, &seen).unwrap().is_empty());
-        assert!(publish(&work, "kivuno/test", "org/repo", "bad", d).is_err());
+        assert!(publish(&work, "kivuno/test", "org/repo", &Receipt::default(), d).is_err());
         assert!(!d.join("push.json").exists());
     }
 }

@@ -1,0 +1,97 @@
+"""Host-owned runner behind `python -B -m unittest discover -s PATH -v`.
+
+Kivuno sends the suite folder and a new report path on stdin. The report comes from
+the unittest result object. Text printed by the project never reaches it. The host
+derives all counts and the verdict from the recorded outcomes.
+"""
+import json
+import os
+import sys
+import unittest
+
+# The worst outcome stands when subtests or fixtures report more than one.
+RANK = ("passed", "expected_failure", "skipped", "failed", "error")
+
+
+class Outcomes(unittest.TextTestResult):
+    seen = {}
+
+    def note(self, test, outcome):
+        key = getattr(test, "test_case", test).id()
+        self.seen[key] = max(self.seen.get(key, outcome), outcome, key=RANK.index)
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.note(test, "passed")
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.note(test, "failed")
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.note(test, "error")
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.note(test, "skipped")
+
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        self.note(test, "expected_failure")
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self.note(test, "failed")
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            self.note(test, "failed" if issubclass(err[0], test.failureException) else "error")
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        if test.id() not in self.seen:
+            self.note(test, "error")
+
+
+def ids(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from ids(item)
+        else:
+            yield item.id()
+
+
+class Runner(unittest.TextTestRunner):
+    resultclass = Outcomes
+    discovered = []
+
+    def run(self, test):
+        Runner.discovered = list(ids(test))
+        return super().run(test)
+
+
+def main():
+    spec = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    here = os.path.dirname(os.path.abspath(__file__))
+    # `python -m unittest` puts the working directory first, not this script's folder.
+    sys.path[:] = [os.getcwd()] + [p for p in sys.path if os.path.abspath(p) != here]
+    done = unittest.main(
+        module=None,
+        argv=["python -m unittest", "discover", "-s", spec["path"], "-v"],
+        testRunner=Runner,
+        exit=False,
+    )
+    report = {
+        "runner": "Python " + sys.version.split()[0],
+        "discovered": Runner.discovered,
+        "outcomes": Outcomes.seen,
+    }
+    with open(spec["report"], "x", encoding="utf-8") as f:
+        json.dump(report, f)
+    sys.exit(not done.result.wasSuccessful())
+
+
+if __name__ == "__main__":
+    main()

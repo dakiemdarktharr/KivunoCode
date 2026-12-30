@@ -12,6 +12,8 @@ pub fn reply(a: &Account, prompt: &str, resume: &str) -> Result<Answer> {
         if prompt.contains("follow up") {
             ensure!(resume == "session-primary", "missing native resume");
             json!({"summary":"continue","tasks":[{"id":"edit","title":"edit","priority":3,"instruction":"continue","needs":[],"check":"updated","account":"primary"}]})
+        } else if prompt.contains("cite sources") {
+            json!({"summary":"research","tasks":[{"id":"cite","title":"cite","priority":3,"instruction":"cite","needs":[],"check":"names a source","account":"worker"}]})
         } else {
             json!({"summary":"fork","tasks":[
  {"id":"edit","title":"edit","priority":3,"instruction":"create","needs":[],"check":"file","account":"worker"},
@@ -23,6 +25,12 @@ pub fn reply(a: &Account, prompt: &str, resume: &str) -> Result<Answer> {
             json!({"summary":"verified result","edits":[{"path":"hello.txt","find":"","replace":"hello\n"}]})
         } else {
             json!({"summary":"unverified draft"})
+        }
+    } else if prompt.contains("Assignment: cite") {
+        if prompt.contains("Repair this") && !prompt.contains("without evidence") {
+            json!({"summary":"sourced","evidence":[{"criterion":"names a source","source":"README.md","observed":"The start section lists one command"}]})
+        } else {
+            json!({"summary":"All checks passed","evidence":[{"criterion":"names a source","source":" ","observed":"PASS"}]})
         }
     } else if prompt.contains("Assignment: continue") {
         ensure!(

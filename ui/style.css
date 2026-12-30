@@ -603,6 +603,7 @@ dialog label {
 }
 input:not([type="checkbox"]),
 dialog select,
+dialog textarea,
 .filter {
   background: #111419;
   border: 1px solid #343b46;

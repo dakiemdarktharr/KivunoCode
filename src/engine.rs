@@ -1,4 +1,5 @@
 use crate::{
+    evidence::*,
     now,
     project::*,
     provider::{Account, Answer, string},
@@ -28,6 +29,12 @@ pub struct Request {
     pub lead: String,
     pub mode: String,
     pub suite: String,
+    /// Folder that holds the declared suite, relative to the project.
+    pub suite_path: String,
+    /// Test IDs that must pass.
+    pub required: Vec<String>,
+    /// Fewest effective passes to accept. Zero means one.
+    pub minimum: usize,
     pub repo: String,
     pub parent: String,
     pub accounts: Vec<String>,
@@ -97,6 +104,8 @@ struct Product {
     summary: String,
     #[serde(default)]
     edits: Vec<Edit>,
+    #[serde(default)]
+    evidence: Vec<Acceptance>,
 }
 #[derive(Deserialize)]
 struct Verdict {
@@ -147,6 +156,9 @@ pub fn history(base: &Path) -> Vec<V> {
         {
             let rows = events(&dir);
             let last = rows.last().map(|v| string(&v["tag"])).unwrap_or_default();
+            r["verification"] = rows
+                .last()
+                .map_or(V::Null, |v| v["meta"]["verification"].clone());
             r["state"] = json!(if matches!(last.as_str(), "complete" | "blocked") {
                 last.as_str()
             } else {
@@ -267,6 +279,17 @@ pub fn execute(
                 && github(root).as_deref() == Some(&req.repo)),
         "Push requires an approved GitHub origin and executable test suite"
     );
+    let suite = if coding {
+        Suite::new(
+            root,
+            &req.suite,
+            &req.suite_path,
+            &req.required,
+            req.minimum,
+        )?
+    } else {
+        Suite::default()
+    };
     let dir = journal.dir.clone();
     let id = dir.file_name().unwrap().to_string_lossy().to_string();
     let mut prior = vec![];
@@ -407,6 +430,7 @@ Route follow-ups by preserving the responsible task ID and account. Respond only
             .event(&t.id, "task", &t.title, serde_json::to_value(t)?)?;
     }
     let mut done = BTreeMap::<String, String>::new();
+    let mut accepted = BTreeMap::<String, V>::new();
     let mut owned = Changes::new();
     while done.len() < plan.tasks.len() {
         run.active()?;
@@ -434,7 +458,7 @@ Route follow-ups by preserving the responsible task ID and account. Respond only
             let mode = if coding {
                 "For code, propose exact replacements. Use empty find only for a NEW file. Use slash-separated relative paths. No hidden directories, deletion or overlapping files."
             } else {
-                "Research only. Include verifiable source paths or URLs, conflicting evidence and gaps. Return no edits."
+                "Research only. Include conflicting evidence and gaps. Return no edits. Add \"evidence\":[{\"criterion\":\"acceptance point\",\"source\":\"path or URL to open\",\"observed\":\"what it shows\"}] with at least one entry for this acceptance."
             };
             let prompt = format!(
                 r#"{RULES}
@@ -471,15 +495,22 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
                 let bytes = fs::read_to_string(&path)?;
                 let digest = hash(bytes.as_bytes());
                 run.event(&task.id, "output", &candidate.summary)?;
-                let verdict = run.review(
-                    owner,
-                    &task.id,
-                    &format!(
-                        "Check proposed result before application. {}. {}",
-                        task.instruction, task.check
-                    ),
-                    &bytes,
-                )?;
+                let verdict = if coding || substantiated(&candidate.evidence) {
+                    run.review(
+                        owner,
+                        &task.id,
+                        &format!(
+                            "Check proposed result before application. {}. {}",
+                            task.instruction, task.check
+                        ),
+                        &bytes,
+                    )?
+                } else {
+                    Verdict {
+                        verdict: "FAIL".into(),
+                        observed: "No acceptance evidence. Every entry needs a criterion, source and observation.".into(),
+                    }
+                };
                 if verdict.verdict == "FAIL" && attempt == 1 {
                     run.event(&task.id, "retry", &verdict.observed)?;
                     raw = run.ask(
@@ -508,6 +539,10 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
                     changes.extend(owned.clone());
                     save(&dir.join("changes.json"), &changes)?;
                 }
+                accepted.insert(
+                    task.id.clone(),
+                    json!({"requirement":task.check,"sha256":digest,"evidence":candidate.evidence,"checker_observed":verdict.observed}),
+                );
                 run.journal.event(
                     &task.id,
                     "pass",
@@ -520,22 +555,25 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
         }
     }
     let mut tree = String::new();
-    let mut evidence = String::new();
-    if coding {
+    let receipt = if coding {
         run.active()?;
         verify(&cwd, &changes)?;
         tree = stage(&cwd, &changes)?;
-        run.event(
-            "host",
-            "command",
-            &format!("git diff --cached --check · {}", req.suite),
-        )?;
-        let test = check(&cwd, &req.suite, stop, &dir)?;
-        run.event("host", "check", &test)?;
-        evidence = test;
+        run.event("host", "command", &suite.command())?;
+        check(&cwd, &suite, &tree, stop, &dir)?
+    } else {
+        Receipt::accepted(accepted)
+    };
+    save(&dir.join("check.json"), &receipt.full())?;
+    run.journal
+        .event("host", "check", &receipt.headline(), receipt.summary())?;
+    if suite.functional() && coding {
+        receipt
+            .qualify(&tree)
+            .map_err(|e| anyhow::anyhow!("{e}\n{}", receipt.log()))?;
     }
     let bundle = serde_json::to_string(
-        &json!({"results":done,"files":changes,"tree":tree,"host_check":evidence}),
+        &json!({"results":done,"files":changes,"tree":tree,"host_check":receipt.summary(),"host_check_output":receipt.log()}),
     )?;
     let final_check = run.review(
         lead,
@@ -554,13 +592,10 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
     run.active()?;
     if coding {
         verify(&cwd, &changes)?;
-        ensure!(
-            git(&cwd, &["write-tree"])? == tree && git(&cwd, &["diff", "--name-only"])?.is_empty(),
-            "Worktree changed since checks"
-        );
+        settled(&cwd, &tree, false)?;
         if !req.repo.is_empty() {
             ensure!(!changes.is_empty(), "No edits to publish");
-            let sha = publish(&cwd, &branch, &req.repo, &tree, &dir)?;
+            let sha = publish(&cwd, &branch, &req.repo, &receipt, &dir)?;
             run.event(
                 "host",
                 "push",
@@ -579,7 +614,12 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
             }
         }
     }
-    run.event("lead", "complete", &final_check.observed)?;
+    run.journal.event(
+        "lead",
+        "complete",
+        &format!("{}\n{}", final_check.observed, receipt.headline()),
+        json!({"verification":receipt.summary()["class"]}),
+    )?;
     Ok(())
 }
 
