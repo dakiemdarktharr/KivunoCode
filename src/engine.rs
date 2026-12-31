@@ -209,11 +209,16 @@ struct Run<'a> {
 }
 impl Run<'_> {
     fn active(&self) -> Result<()> {
+        self.wanted()?;
+        ensure!(now() < self.deadline, "Dispatch budget expired");
+        Ok(())
+    }
+    /// The deadline bounds new work. Finished work counts until the user stops the run.
+    fn wanted(&self) -> Result<()> {
         ensure!(
             !self.stop.load(Ordering::Relaxed),
             "Stopped. Review the checkpoint before continuing."
         );
-        ensure!(now() < self.deadline, "Dispatch budget expired");
         Ok(())
     }
     fn event(&self, id: &str, tag: &str, msg: &str) -> Result<()> {
@@ -258,7 +263,7 @@ impl Run<'_> {
             &format!("{} in · {} out", input, output),
             json!({"session":session,"input":input,"output":output,"account":a.id,"model":model}),
         )?;
-        self.active()?;
+        self.wanted()?;
         Ok(text)
     }
     fn review(&self, owner: &Account, id: &str, brief: &str, data: &str) -> Result<Verdict> {
@@ -555,7 +560,7 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
                     verdict.observed
                 );
                 ensure!(hash(&fs::read(path)?) == digest, "Submitted result changed");
-                run.active()?;
+                run.wanted()?;
                 verify(&cwd, &changes)?;
                 if coding {
                     // Record the files that were written before an error too. A follow-up
@@ -615,7 +620,7 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
         "Integration blocked: {}",
         final_check.observed
     );
-    run.active()?;
+    run.wanted()?;
     if coding {
         verify(&cwd, &changes)?;
         settled(&cwd, &tree, false)?;
@@ -655,6 +660,28 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_turn_that_crosses_the_deadline_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = Account {
+            kind: "fixture".into(),
+            online: true,
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        let run = Run {
+            journal: Journal::new(tmp.path().into(), std::sync::Arc::new(|_| {})),
+            stop: &stop,
+            cwd: tmp.path().into(),
+            prior: vec![],
+            team: &[],
+            deadline: now() + 1500,
+        };
+        let ask = || run.ask("one", &a, "take two seconds", 1, false);
+        ask().unwrap();
+        // The deadline bounds new turns.
+        assert!(ask().unwrap_err().to_string().contains("budget expired"));
+    }
     #[test]
     fn graph_rules() {
         let mut p:Plan=structured(r#"{"summary":"start","tasks":[{"id":"a","title":"A","priority":1,"needs":[],"instruction":"do","check":"verify"}]}"#).unwrap();

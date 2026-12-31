@@ -52,6 +52,10 @@ const status = (a) =>
     : a.online
       ? "Connected"
       : "Offline";
+// The host reads the limits again when a run starts.
+const full = (a) =>
+  a.limits?.allowed === false ||
+  ["primary", "secondary"].some((k) => a.limits?.[k]?.usedPercent >= 100);
 const label = (t) => (t.model || t.owner || "") + " · P" + t.priority;
 // Tasks that did not pass stay open when a run has ended.
 const settle = () => {
@@ -69,7 +73,8 @@ const stats = (rows) =>
     },
     { input: 0, output: 0, turns: 0 },
   );
-function newTerm(run = "") {
+// A terminal that the user did not ask for leaves the page and the keyboard as they are.
+function newTerm(run = "", quiet = false) {
   if (terms.size >= 12) return toast("Up to 12 terminals per window");
   const id = "shell." + ++serial,
     title = `${run ? "Worktree" : "PowerShell"} ${serial}`;
@@ -101,9 +106,15 @@ function newTerm(run = "") {
   term.loadAddon(fit);
   term.open(el.lastElementChild);
   terms.set(id, { term, fit, el, title, run });
-  focus = id;
-  zoom = "";
-  show("desk");
+  if (quiet) {
+    focus ||= id;
+    sidebar();
+    layout();
+  } else {
+    focus = id;
+    zoom = "";
+    show("desk");
+  }
   fit.fit();
   send("open", { id, run, cols: term.cols, rows: term.rows });
   term.onData((text) => send("write", { id, text }));
@@ -121,9 +132,10 @@ function newTerm(run = "") {
   });
   obs.observe(el);
   terms.get(id).obs = obs;
-  term.focus();
+  if (!quiet) term.focus();
   if (info.smoke)
     send("write", { id, text: "Write-Output ('KIVUNO' + '_OK')\r" });
+  return terms.get(id);
 }
 function reset() {
   for (const t of tasks.values()) t.el.remove();
@@ -335,7 +347,9 @@ function append(e, replay = false) {
     sidebar();
     layout();
     lead();
-    detail();
+    // The log keeps the selected text and its rows. The first event names the run.
+    if (page === "records" && e.tag !== "user") record(e);
+    else detail();
   }
 }
 function show(key) {
@@ -408,20 +422,20 @@ function detail() {
     }
   }
 }
+const matches = (e) =>
+  (filter === "all" || e.tag === filter) &&
+  JSON.stringify(e).toLowerCase().includes(search.toLowerCase());
+const row = (e) =>
+  `<div class="log">${entry(e, true)}${e.meta && ["usage", "check", "pass", "claim"].includes(e.tag) ? `<pre>${esc(JSON.stringify(e.meta, null, 2))}</pre>` : ""}</div>`;
 function logs() {
-  const rows = events.filter(
-    (e) =>
-      (filter === "all" || e.tag === filter) &&
-      JSON.stringify(e).toLowerCase().includes(search.toLowerCase()),
-  );
+  const rows = events.filter(matches).reverse();
   $("#log").innerHTML =
-    rows
-      .reverse()
-      .map(
-        (e) =>
-          `<div class="log">${entry(e, true)}${e.meta && ["usage", "check", "pass", "claim"].includes(e.tag) ? `<pre>${esc(JSON.stringify(e.meta, null, 2))}</pre>` : ""}</div>`,
-      )
-      .join("") || "<p>No matching events.</p>";
+    rows.map(row).join("") || '<p id="none">No matching events.</p>';
+}
+function record(e) {
+  if (!matches(e)) return;
+  $("#none")?.remove();
+  $("#log").insertAdjacentHTML("afterbegin", row(e));
 }
 function dialog(title, html, action, label) {
   modal.innerHTML = `<div class="head"><h2>${esc(title)}</h2><div class="grow"></div>${btn("dismiss", "x")}</div>${html}<div class="tools">${btn("dismiss", "x", "Cancel")}${btn(action, "arrow-right", label, "", "primary")}</div>`;
@@ -472,7 +486,7 @@ function prepare() {
       .filter((a) => a.online)
       .map(
         (a) =>
-          `<label><input type="checkbox" class="member" value="${a.id}" checked ${lead === a.id ? "disabled" : ""}>${esc(a.label)} · ${provider(a)}</label>`,
+          `<label><input type="checkbox" class="member" value="${a.id}" ${lead === a.id ? "checked disabled" : full(a) ? "" : "checked"}>${esc(a.label)} · ${provider(a)}${full(a) ? " · at limit" : ""}</label>`,
       )
       .join(
         "",
@@ -767,8 +781,7 @@ window.receive = (m) => {
         m.data.tag === "workspace" &&
         !Array.from(terms.values()).some((t) => t.cwd === active.cwd)
       ) {
-        newTerm(active.run);
-        let term = terms.get(focus);
+        const term = newTerm(active.run, true);
         if (term) term.cwd = active.cwd;
       }
       break;

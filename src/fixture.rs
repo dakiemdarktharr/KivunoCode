@@ -1,6 +1,9 @@
 use crate::{engine::*, project::*, provider::*, *};
 use serde_json::json;
 pub fn reply(a: &Account, prompt: &str, resume: &str) -> Result<Answer> {
+    if prompt.contains("take two seconds") {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
     // A goal can carry the exact edits of a single scripted task.
     let script = prompt
         .split_once("<edits>")

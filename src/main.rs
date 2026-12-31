@@ -153,8 +153,8 @@ impl Host {
                     .insert(id.clone(), Shell::start(id, &cwd, &v, ui)?);
             }
             "write" => {
-                if let Some(s) = self.shells.get_mut(&id) {
-                    s.write(&string(&v["text"]))?;
+                if let Some(s) = self.shells.get(&id) {
+                    s.write(string(&v["text"]));
                 }
             }
             "resize" => {
@@ -200,9 +200,11 @@ impl Host {
                 );
                 let mut accounts = self.accounts.lock().unwrap().clone();
                 accounts.retain(|a| req.accounts.contains(&a.id));
+                // The run reads the limits again before it starts and names a profile without
+                // capacity. The limits known here can be out of date.
                 ensure!(
-                    !accounts.is_empty() && accounts.iter().all(Account::ready),
-                    "Select an available subscription"
+                    !accounts.is_empty() && accounts.iter().all(|a| a.online),
+                    "Select a connected subscription"
                 );
                 ensure!(
                     accounts

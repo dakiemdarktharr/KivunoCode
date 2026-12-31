@@ -34,6 +34,16 @@ impl Group {
         });
         Self { job }
     }
+    /// Leave out what the child starts from now on, such as a browser.
+    pub fn keep_children(&self) {
+        if let Some(job) = &self.job {
+            use windows_sys::Win32::System::JobObjects::*;
+            limit(
+                job,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            );
+        }
+    }
     /// Let helpers that outlive a finished command continue.
     pub fn release(mut self) {
         if let Some(job) = self.job.take() {
@@ -89,7 +99,41 @@ impl Group {
     pub fn of(_: &Child) -> Self {
         Self {}
     }
+    pub fn keep_children(&self) {}
     pub fn release(self) {}
+}
+
+#[test]
+fn a_kept_child_outlives_the_group() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let late = "import time; time.sleep(4); open('late', 'w').close()";
+    let script = format!(
+        "import subprocess, sys, time\ninput()\nsubprocess.Popen([sys.executable, '-c', {late:?}])\nopen('ready', 'w').close()\ntime.sleep(300)"
+    );
+    let mut child = crate::command("python")
+        .args(["-c", &script])
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let group = Group::of(&child);
+    group.keep_children();
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    let wait = |name: &str| {
+        while !tmp.path().join(name).exists() {
+            assert!(Instant::now() < end, "no {name}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait("ready");
+    drop(group);
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the child still runs");
+        thread::sleep(Duration::from_millis(50));
+    }
+    wait("late");
 }
 
 /// Run a command that waits for a network. It ends on the stop request and at the limit.

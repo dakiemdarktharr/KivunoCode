@@ -1,14 +1,17 @@
 //! One PowerShell pane. The page confirms what it has drawn, and the shell waits when the
 //! page falls behind. Without that, a long listing piles up in memory and Ctrl C acts late.
 use crate::engine::SendUi;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde_json::{Value as V, json};
 use std::{
     io::{Read, Write},
     path::Path,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{Sender, channel},
+    },
     thread,
     time::Duration,
 };
@@ -82,7 +85,7 @@ impl Flow {
 
 pub struct Shell {
     master: Box<dyn MasterPty + Send>,
-    input: Box<dyn Write + Send>,
+    input: Sender<String>,
     child: Box<dyn ChildKiller + Send + Sync>,
     flow: Arc<Flow>,
 }
@@ -102,6 +105,8 @@ fn size(v: &V) -> PtySize {
 }
 impl Shell {
     pub fn start(id: String, cwd: &Path, v: &V, ui: SendUi) -> Result<Self> {
+        // The terminal would open in the home folder instead.
+        ensure!(cwd.is_dir(), "Folder {} no longer exists", cwd.display());
         let p = portable_pty::native_pty_system().openpty(size(v))?;
         let mut cmd = CommandBuilder::new(if cfg!(windows) {
             "powershell.exe"
@@ -115,7 +120,17 @@ impl Shell {
         let mut child = p.slave.spawn_command(cmd)?;
         drop(p.slave);
         let read = p.master.try_clone_reader()?;
-        let input = p.master.take_writer()?;
+        let mut writer = p.master.take_writer()?;
+        // A shell that waits for the page takes no input. The window must not wait with it,
+        // since it also passes on what the page has drawn.
+        let (input, text) = channel::<String>();
+        thread::spawn(move || {
+            for text in text {
+                if writer.write_all(text.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
         let killer = child.clone_killer();
         let flow = Arc::new(Flow::default());
         let f = flow.clone();
@@ -137,8 +152,9 @@ impl Shell {
             flow,
         })
     }
-    pub fn write(&mut self, text: &str) -> Result<()> {
-        Ok(self.input.write_all(text.as_bytes())?)
+    pub fn write(&self, text: String) {
+        // The shell can have ended, which the pane shows.
+        let _ = self.input.send(text);
     }
     pub fn resize(&self, v: &V) -> Result<()> {
         self.master.resize(size(v))
@@ -152,19 +168,15 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        sync::mpsc::{Receiver, channel},
-        time::Instant,
-    };
+    use std::{fs, sync::mpsc::Receiver, time::Instant};
     fn shell(cwd: &Path) -> (Shell, Receiver<V>) {
         let (tx, rx) = channel();
         let ui: SendUi = Arc::new(move |v| {
             let _ = tx.send(v);
         });
-        let mut shell = Shell::start("s".into(), cwd, &json!({}), ui).unwrap();
+        let shell = Shell::start("s".into(), cwd, &json!({}), ui).unwrap();
         // The terminal answers this question from Windows at start.
-        shell.write("\x1b[1;1R").unwrap();
+        shell.write("\x1b[1;1R".into());
         (shell, rx)
     }
     /// Draw messages until `done`, and return the output.
@@ -185,21 +197,27 @@ mod tests {
         }
     }
     #[test]
+    fn a_removed_worktree_is_named() {
+        let gone = std::env::temp_dir().join("kivuno-removed-worktree");
+        let ui: SendUi = Arc::new(|_| {});
+        let error = Shell::start("s".into(), &gone, &json!({}), ui).err();
+        assert!(error.is_some_and(|e| e.to_string().contains("kivuno-removed-worktree")));
+    }
+    #[test]
     fn exit_is_reported_after_the_last_output() {
-        let (mut shell, rx) = shell(&std::env::temp_dir());
-        shell.write("'last ' + 'line'; exit\r").unwrap();
+        let (shell, rx) = shell(&std::env::temp_dir());
+        shell.write("'last ' + 'line'; exit\r".into());
         let text = draw(&shell, &rx, |v, _| v["type"] == "exit");
         assert!(text.contains("last line"), "{text}");
     }
     #[test]
     fn output_waits_for_the_page() {
-        let (mut shell, rx) = shell(&std::env::temp_dir());
+        let (shell, rx) = shell(&std::env::temp_dir());
         draw(&shell, &rx, |_, text| text.contains("PS "));
-        shell
-            .write(
-                "$x = 'abcdefghij' * 800; 1..400 | % { [Console]::WriteLine($x) }; 'EN' + 'DED'\r",
-            )
-            .unwrap();
+        shell.write(
+            "$x = 'abcdefghij' * 800; 1..400 | % { [Console]::WriteLine($x) }; 'EN' + 'DED'\r"
+                .into(),
+        );
         // The page draws nothing. More than three megabytes are on their way.
         thread::sleep(Duration::from_secs(10));
         let waiting = shell.flow.backlog.lock().unwrap().bytes.len();
@@ -215,6 +233,25 @@ mod tests {
         draw(&shell, &rx, |_, text| text.contains("ENDED"));
     }
     #[test]
+    fn a_large_paste_does_not_block_the_window() {
+        let (shell, rx) = shell(&std::env::temp_dir());
+        draw(&shell, &rx, |_, text| text.contains("PS "));
+        shell.write("$x = 'abcdefghij' * 800; while (1) { [Console]::WriteLine($x) }\r".into());
+        // The page draws nothing, so the shell waits. The window handles `drawn` on the
+        // thread that writes, and a write that waits for the shell would never end.
+        thread::sleep(Duration::from_secs(5));
+        let (tx, done) = channel();
+        thread::spawn(move || {
+            for _ in 0..64 {
+                shell.write("pasted text ".repeat(1000));
+                shell.resize(&json!({"cols": 100})).unwrap();
+            }
+            tx.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(20))
+            .expect("the window is blocked");
+    }
+    #[test]
     fn closing_ends_the_programs_in_the_shell() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(
@@ -222,9 +259,9 @@ mod tests {
             "import time\nwhile True:\n    open('beat', 'a').write('x')\n    time.sleep(0.05)\n",
         )
         .unwrap();
-        let (mut shell, rx) = shell(tmp.path());
+        let (shell, rx) = shell(tmp.path());
         draw(&shell, &rx, |_, text| text.contains("PS "));
-        shell.write("python beat.py\r").unwrap();
+        shell.write("python beat.py\r".into());
         let end = Instant::now() + Duration::from_secs(60);
         let beat = tmp.path().join("beat");
         while !beat.exists() {

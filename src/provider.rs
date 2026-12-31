@@ -226,12 +226,16 @@ impl Account {
         } else {
             if login {
                 let mut p = Pipe::open(self.cli().args(["auth", "login", "--claudeai"]))?;
-                // The CLI opens the browser, which must stay open after sign-in.
-                if let Some(group) = p.group.take() {
-                    group.release();
+                // The CLI opens the browser, which must stay open. The CLI itself ends with
+                // this window.
+                if let Some(group) = &p.group {
+                    group.keep_children();
                 }
                 p.stdin.take();
                 p.wait(360)?;
+                if let Some(group) = p.group.take() {
+                    group.release();
+                }
             }
             let mut p = Pipe::open(self.cli().args(["auth", "status", "--json"]))?;
             p.stdin.take();
@@ -380,8 +384,7 @@ impl Account {
                     if v["type"] == "result" {
                         ans.text = string(&v["result"]);
                     }
-                    ans.input = v["usage"]["input_tokens"].as_u64().unwrap_or_default();
-                    ans.output = v["usage"]["output_tokens"].as_u64().unwrap_or_default();
+                    (ans.input, ans.output) = tokens(&v["usage"]);
                     break;
                 }
                 "turn.failed" => bail!("Provider turn failed. Check sign-in, sandbox and model."),
@@ -391,6 +394,17 @@ impl Account {
         ensure!(!ans.text.trim().is_empty(), "Empty provider response");
         Ok(ans)
     }
+}
+/// Input and output of a turn. Codex includes cached input in `input_tokens`. Claude reports
+/// it in two more fields, which Codex does not have.
+fn tokens(usage: &V) -> (u64, u64) {
+    let n = |key: &str| usage[key].as_u64().unwrap_or_default();
+    let input = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ];
+    (input.into_iter().map(n).sum(), n("output_tokens"))
 }
 fn items(v: &V) -> impl Iterator<Item = &V> {
     v.as_array().into_iter().flatten()
@@ -530,6 +544,13 @@ mod tests {
         });
         let error = rx.recv_timeout(Duration::from_secs(20));
         assert_eq!(error.as_deref(), Ok("Stopped by user"));
+    }
+    #[test]
+    fn cached_input_is_counted() {
+        let claude = json!({"input_tokens":4,"cache_creation_input_tokens":900,"cache_read_input_tokens":12000,"output_tokens":50});
+        assert_eq!(tokens(&claude), (12904, 50));
+        let codex = json!({"input_tokens":12904,"cached_input_tokens":12000,"output_tokens":50});
+        assert_eq!(tokens(&codex), (12904, 50));
     }
     #[test]
     fn unreadable_output_is_skipped() {

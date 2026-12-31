@@ -50,6 +50,7 @@ function page() {
   const sent = [],
     written = [],
     handlers = {},
+    focused = [],
     root = new Element();
   class Terminal {
     cols = 90;
@@ -59,7 +60,9 @@ function page() {
     onData() {}
     onResize() {}
     attachCustomKeyEventHandler() {}
-    focus() {}
+    focus() {
+      focused.push(this);
+    }
     write(data, drawn) {
       written.push({ data, drawn });
     }
@@ -86,6 +89,7 @@ function page() {
   const p = {
     sent,
     written,
+    focused,
     $: (s) => root.querySelector(s),
     read: (code) => vm.runInContext(code, context),
     receive: (m) => window.receive(m),
@@ -247,4 +251,54 @@ test("a saved run shows no running task", () => {
   );
   p.click("priority", "one");
   assert.equal(p.read('tasks.get("one").el').querySelector(".bar small").textContent, "A · P1");
+});
+test("the worktree terminal does not take the keyboard", () => {
+  const p = page();
+  p.receive({ type: "running" });
+  p.event("lead", "user", run);
+  p.click("tab", "lead");
+  p.focused.length = 0;
+  p.event("host", "workspace");
+  const open = p.sent.filter((m) => m.op === "open").at(-1);
+  assert.equal(open.run, "1");
+  assert.equal(p.focused.length, 0);
+  assert.equal(p.read("page"), "lead");
+  p.click("terminal", "");
+  assert.equal(p.focused.length, 1);
+  assert.equal(p.read("page"), "desk");
+});
+test("a profile at its limit is not selected", () => {
+  const p = page();
+  const full = { primary: { usedPercent: 100 } };
+  p.receive({
+    type: "profiles",
+    data: [
+      { id: "a", kind: "codex", label: "A", online: true, limits: {} },
+      { id: "b", kind: "codex", label: "B", online: true, limits: full },
+    ],
+  });
+  p.$("#prompt").value = "goal";
+  p.click("run");
+  const html = p.read("modal").innerHTML;
+  assert.match(html, /value="a" checked/);
+  assert.doesNotMatch(html, /value="b" checked/);
+  assert.match(html, /B · Codex · at limit/);
+});
+test("a new event adds one record", () => {
+  const p = page();
+  p.receive({ type: "load", run, events: [] });
+  p.event("lead", "user", run);
+  p.click("tab", "records");
+  p.$("#detail").innerHTML = "kept";
+  p.$("#log").innerHTML = "kept";
+  p.event("one", "output");
+  assert.equal(p.$("#detail").innerHTML, "kept");
+  assert.match(p.$("#log").innerHTML, /kept/);
+  assert.match(p.$("#log").innerHTML, /one \/ output/);
+  p.click("filter", "command");
+  assert.doesNotMatch(p.$("#log").innerHTML, /one \/ /);
+  p.event("two", "output");
+  assert.doesNotMatch(p.$("#log").innerHTML, /two \/ /);
+  p.event("two", "command");
+  assert.match(p.$("#log").innerHTML, /two \/ /);
 });
