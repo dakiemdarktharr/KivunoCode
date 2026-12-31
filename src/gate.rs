@@ -439,3 +439,96 @@ fn long_paths() -> Result<()> {
     assert!(lab.base().join("1/work").join(name).exists());
     Ok(())
 }
+#[test]
+fn undone_edit_can_continue() -> Result<()> {
+    let lab = Lab::new(&[("a.txt", "hello\n")]);
+    let swap = |a: &str, b: &str| edits(json!([{"path":"a.txt","find":a,"replace":b}]));
+    lab.run("1", json!({"suite":"diff","goal":swap("hello", "hi")}))?;
+    lab.run(
+        "2",
+        json!({"suite":"diff","parent":"1","goal":swap("hi", "hello")}),
+    )?;
+    lab.run(
+        "3",
+        json!({"suite":"diff","parent":"2","goal":swap("hello", "bye")}),
+    )
+}
+#[test]
+fn refused_follow_up_keeps_the_previous_run() -> Result<()> {
+    let lab = Lab::new(&[]);
+    let make = |name: &str| edits(json!([{"path":name,"find":"","replace":"one\n"}]));
+    lab.run("1", json!({"suite":"diff","goal":make("a.txt")}))?;
+    let file = lab.base().join("1/work/a.txt");
+    fs::write(&file, "manual\n")?;
+    let next = json!({"suite":"diff","parent":"1","goal":make("b.txt")});
+    let error = lab.run("2", next.clone()).unwrap_err().to_string();
+    assert!(error.contains("Stale evidence"), "{error}");
+    fs::write(&file, "one\n")?;
+    lab.run("3", next)?;
+    let files: V = serde_json::from_slice(&fs::read(lab.base().join("3/changes.json"))?)?;
+    assert_eq!(files.as_object().unwrap().len(), 2);
+    Ok(())
+}
+#[test]
+fn unfinished_line_keeps_earlier_events() -> Result<()> {
+    let lab = Lab::new(&[]);
+    lab.run("1", json!({"suite":"diff"}))?;
+    let before = events(&lab.base().join("1")).len();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(lab.base().join("1/events.jsonl"))?;
+    // A crash can cut a line inside a character.
+    file.write_all("{\"text\":\"thư".as_bytes().split_last().unwrap().1)?;
+    assert_eq!(events(&lab.base().join("1")).len(), before);
+    Ok(())
+}
+#[test]
+fn history_reads_the_last_event() -> Result<()> {
+    let lab = Lab::new(&[]);
+    lab.run("1", json!({"suite":"diff"}))?;
+    let state = |lab: &Lab| {
+        let run = history(&lab.base()).remove(0);
+        (run["state"].clone(), run["verification"].clone())
+    };
+    let done = (json!("complete"), json!("format"));
+    assert_eq!(state(&lab), done);
+    let path = lab.base().join("1/events.jsonl");
+    let add = |line: &str| -> Result<()> {
+        let mut file = fs::OpenOptions::new().append(true).open(&path)?;
+        Ok(file.write_all(line.as_bytes())?)
+    };
+    // A cut line after the result, longer than one read.
+    add(&format!(
+        "{{\"tag\":\"blocked\",\"text\":\"{}",
+        "é".repeat(90_000)
+    ))?;
+    assert_eq!(state(&lab), done);
+    add("\"}\n")?;
+    assert_eq!(state(&lab).0, "blocked");
+    add("{\"tag\":\"output\"}\n")?;
+    assert_eq!(state(&lab).0, "interrupted");
+    Ok(())
+}
+#[test]
+fn auto_prefers_the_least_used_profile() -> Result<()> {
+    let mut lab = Lab::new(&[]);
+    for (account, used) in lab.team.iter_mut().zip([json!(20), json!(3.5)]) {
+        account.limits = json!({"primary":{"usedPercent":used}});
+    }
+    lab.run("1", json!({"suite":"diff"}))?;
+    assert_eq!(history(&lab.base())[0]["lead"], "worker");
+    Ok(())
+}
+#[test]
+fn unchanged_tree_is_not_published() {
+    let lab = Lab::new(&[("test_sample.py", &case(PASS)), ("a.txt", "a\n")]);
+    let goal = edits(json!([
+        {"path":"a.txt","find":"a","replace":"b"},
+        {"path":"a.txt","find":"b","replace":"a"},
+    ]));
+    let error = lab
+        .run("1", json!({"suite":"python","goal":goal,"repo":"org/repo"}))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "No edits to publish");
+    assert!(!lab.base().join("1/push.json").exists());
+}

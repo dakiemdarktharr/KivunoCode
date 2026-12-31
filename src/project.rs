@@ -244,17 +244,17 @@ pub fn stage(root: &Path, seen: &Changes) -> Result<String> {
     // Git reports paths from the top of the repository.
     let prefix = git(root, &["rev-parse", "--show-prefix"])?;
     let files = names.split_terminator('\0').collect::<BTreeSet<_>>();
-    ensure!(
-        files
-            == seen
-                .keys()
-                .map(|s| format!("{prefix}{s}"))
-                .collect::<BTreeSet<_>>()
-                .iter()
-                .map(|s| s.as_str())
-                .collect(),
-        "Staged paths differ from worker outputs"
-    );
+    let edited: BTreeSet<_> = seen.keys().map(|s| format!("{prefix}{s}")).collect();
+    let mut same = files.iter().all(|f| edited.contains(*f));
+    for name in edited.iter().filter(|n| !files.contains(n.as_str())) {
+        // An edit that restores the committed text leaves nothing to stage.
+        same &= git(root, &["rev-parse", "--verify", &format!(":{name}")]).ok()
+            == Some(git(
+                root,
+                &["rev-parse", "--verify", &format!("HEAD:{name}")],
+            )?);
+    }
+    ensure!(same, "Staged paths differ from worker outputs");
     ensure!(
         git(
             root,

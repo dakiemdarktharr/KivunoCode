@@ -141,11 +141,35 @@ impl Journal {
     }
 }
 pub fn events(dir: &Path) -> Vec<V> {
-    fs::read_to_string(dir.join("events.jsonl"))
-        .unwrap_or_default()
+    // A crash can cut the last line inside a character. The other lines stay readable.
+    String::from_utf8_lossy(&fs::read(dir.join("events.jsonl")).unwrap_or_default())
         .lines()
         .filter_map(|s| serde_json::from_str(s).ok())
         .collect()
+}
+/// The last readable event, taken from the end of the file. A run keeps whole command
+/// outputs, and the sidebar needs one line of each run.
+fn last_event(dir: &Path) -> Option<V> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(dir.join("events.jsonl")).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut span = 1 << 16;
+    loop {
+        let start = size.saturating_sub(span);
+        let mut tail = vec![];
+        file.seek(SeekFrom::Start(start)).ok()?;
+        (&mut file).take(size - start).read_to_end(&mut tail).ok()?;
+        // The first line is cut unless the whole file was read.
+        let lines: Vec<_> = tail.split(|b| *b == b'\n').collect();
+        let found = lines[usize::from(start > 0)..]
+            .iter()
+            .rev()
+            .find_map(|line| serde_json::from_slice(line).ok());
+        if found.is_some() || start == 0 {
+            return found;
+        }
+        span *= 8;
+    }
 }
 pub fn history(base: &Path) -> Vec<V> {
     let mut list = vec![];
@@ -154,11 +178,9 @@ pub fn history(base: &Path) -> Vec<V> {
         if let Ok(data) = fs::read(dir.join("run.json"))
             && let Ok(mut r) = serde_json::from_slice::<V>(&data)
         {
-            let rows = events(&dir);
-            let last = rows.last().map(|v| string(&v["tag"])).unwrap_or_default();
-            r["verification"] = rows
-                .last()
-                .map_or(V::Null, |v| v["meta"]["verification"].clone());
+            let last = last_event(&dir).unwrap_or_default();
+            r["verification"] = last["meta"]["verification"].clone();
+            let last = string(&last["tag"]);
             r["state"] = json!(if matches!(last.as_str(), "complete" | "blocked") {
                 last.as_str()
             } else {
@@ -352,7 +374,8 @@ pub fn execute(
             .context("Selected orchestrator unavailable")?;
         team.swap(0, i)
     } else {
-        team.sort_by_key(|a| a.limits["primary"]["usedPercent"].as_u64().unwrap_or(50));
+        let used = |a: &Account| a.limits["primary"]["usedPercent"].as_f64().unwrap_or(50.);
+        team.sort_by(|a, b| used(a).total_cmp(&used(b)));
     }
     let lead = &team[0];
     let branch = if parent.is_null() {
@@ -367,6 +390,21 @@ pub fn execute(
     } else {
         PathBuf::from(string(&parent["cwd"]))
     };
+    // A refused follow-up must not become the latest run. The files that agents changed are
+    // known through that run only.
+    let mut changes = Changes::new();
+    if coding && !parent.is_null() {
+        ensure!(
+            git(&cwd, &["branch", "--show-current"])? == branch,
+            "Worktree changed"
+        );
+        let old = previous(dir.parent().unwrap(), &req.parent)?;
+        if !old.join("push.json").exists() && old.join("changes.json").exists() {
+            changes = serde_json::from_slice(&fs::read(old.join("changes.json"))?)?;
+            verify(&cwd, &changes)?;
+            save(&dir.join("changes.json"), &changes)?;
+        }
+    }
     let mut config = serde_json::to_value(req)?;
     config["origin"] = json!(origin);
     config["lead"] = json!(lead.id);
@@ -384,20 +422,7 @@ pub fn execute(
         team: &team,
         deadline: now() + 45 * 60 * 1000,
     };
-    let mut changes = Changes::new();
     if coding {
-        if !parent.is_null() {
-            ensure!(
-                git(&cwd, &["branch", "--show-current"])? == branch,
-                "Worktree changed"
-            );
-            let old = previous(dir.parent().unwrap(), &req.parent)?;
-            if !old.join("push.json").exists() && old.join("changes.json").exists() {
-                changes = serde_json::from_slice(&fs::read(old.join("changes.json"))?)?;
-                verify(&cwd, &changes)?;
-                save(&dir.join("changes.json"), &changes)?;
-            }
-        }
         run.event("host", "workspace", &cwd.to_string_lossy())?;
     }
     let roster = team
@@ -591,7 +616,10 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
         verify(&cwd, &changes)?;
         settled(&cwd, &tree, false)?;
         if !req.repo.is_empty() {
-            ensure!(!changes.is_empty(), "No edits to publish");
+            ensure!(
+                git(&cwd, &["rev-parse", "HEAD^{tree}"])? != tree,
+                "No edits to publish"
+            );
             let sha = publish(&cwd, &branch, &req.repo, &receipt, &dir)?;
             run.event(
                 "host",
