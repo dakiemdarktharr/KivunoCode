@@ -16,13 +16,27 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["-c", "core.hooksPath=NUL", "-c", "commit.gpgSign=false"])
+        // Run folders are deep enough to push repository paths past 260 characters.
+        .args(["-c", "core.longpaths=true", "-c", "core.quotepath=false"])
         .args(args)
         .output()?;
-    ensure!(
-        out.status.success(),
-        "git {} failed. Check your branch, permissions and Git configuration.",
-        args[0]
-    );
+    if !out.status.success() {
+        // `diff --check` explains itself on standard output.
+        let text = [out.stderr, out.stdout].concat();
+        let text = String::from_utf8_lossy(&text);
+        let reason: String = text.trim().chars().take(1500).collect();
+        bail!(
+            "git {} failed. {}",
+            args.iter()
+                .find(|a| !a.contains('=') && **a != "-c")
+                .unwrap_or(&""),
+            if reason.is_empty() {
+                "Check your branch, permissions and Git configuration."
+            } else {
+                &reason
+            }
+        );
+    }
     Ok(String::from_utf8(out.stdout)?.trim_end().to_owned())
 }
 pub fn github(root: &Path) -> Option<String> {
@@ -41,11 +55,32 @@ pub fn github(root: &Path) -> Option<String> {
         }))
     .then(|| repo.to_owned())
 }
-pub fn worktree(root: &Path, dir: &Path, branch: &str) -> Result<()> {
+/// Folder for the records of the project at `root`. Windows opens one folder under many
+/// spellings, so the name comes from the real path. Records made under the given spelling
+/// stay in use.
+pub fn records(base: &Path, root: &Path) -> PathBuf {
+    let name = |p: &Path| {
+        let p = p.to_string_lossy();
+        base.join(hash(p.trim_start_matches(r"\\?\").as_bytes()))
+    };
+    let given = name(root);
+    match root.canonicalize().map(|p| name(&p)) {
+        Ok(real) if real.exists() || !given.exists() => real,
+        _ => given,
+    }
+}
+/// Create the worktree in `dir` and return the folder in it that matches `root`, which can
+/// be below the top of the repository.
+pub fn worktree(root: &Path, dir: &Path, branch: &str) -> Result<PathBuf> {
     ensure!(
         git(root, &["status", "--porcelain"])?.is_empty(),
         "Commit or stash changes first. Code starts from a clean Git HEAD."
     );
+    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
+    if !prefix.is_empty() {
+        git(root, &["rev-parse", "--verify", "HEAD:./"])
+            .context("Commit the project folder first")?;
+    }
     git(
         root,
         &[
@@ -57,13 +92,24 @@ pub fn worktree(root: &Path, dir: &Path, branch: &str) -> Result<()> {
             "HEAD",
         ],
     )?;
-    Ok(())
+    Ok(dir.join(prefix.trim_end_matches('/')))
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Edit {
     pub path: String,
     pub find: String,
     pub replace: String,
+}
+/// Names that Windows maps to a device in every folder, with or without an extension.
+fn device(lower: &str) -> bool {
+    let stem = lower.split('.').next().unwrap().trim_end();
+    let port = |p| {
+        stem.strip_prefix(p).is_some_and(|n: &str| {
+            let mut n = n.chars();
+            matches!(n.next(), Some('1'..='9' | '¹' | '²' | '³')) && n.next().is_none()
+        })
+    };
+    matches!(stem, "con" | "prn" | "aux" | "nul") || port("com") || port("lpt")
 }
 pub fn safe_path(root: &Path, name: &str) -> Result<PathBuf> {
     let mut current = root.to_path_buf();
@@ -75,10 +121,7 @@ pub fn safe_path(root: &Path, name: &str) -> Result<PathBuf> {
                 && !s.starts_with('.')
                 && !s.ends_with(['.', ' '])
                 && s.chars().all(|c| c.is_alphanumeric() || " _-.".contains(c))
-                && !matches!(
-                    lower.split('.').next().unwrap(),
-                    "con" | "prn" | "aux" | "nul" | "com1" | "lpt1"
-                )
+                && !device(&lower)
                 && !matches!(
                     lower.as_str(),
                     "node_modules" | "target" | "credentials" | "auth.json"
@@ -116,7 +159,9 @@ pub fn apply(root: &Path, edits: &[Edit], seen: &mut Changes) -> Result<()> {
             std::collections::btree_map::Entry::Occupied(v) => v.into_mut(),
             std::collections::btree_map::Entry::Vacant(v) => {
                 ensure!(
-                    !seen.keys().any(|k| k.eq_ignore_ascii_case(&e.path)),
+                    !seen
+                        .keys()
+                        .any(|k| k.to_lowercase() == e.path.to_lowercase()),
                     "Overlapping task ownership for {}",
                     e.path
                 );
@@ -137,16 +182,16 @@ pub fn apply(root: &Path, edits: &[Edit], seen: &mut Changes) -> Result<()> {
             ensure!(content.is_empty(), "File already exists");
             *content = e.replace.clone();
         } else {
-            let (find, replace) = if content.contains("\r\n") {
-                (
-                    e.find.replace("\r\n", "\n").replace('\n', "\r\n"),
-                    e.replace.replace("\r\n", "\n").replace('\n', "\r\n"),
-                )
+            // Keep the line endings around the block, also in a file that mixes them.
+            let lf = |s: &str| s.replace("\r\n", "\n");
+            let crlf = |s: &str| lf(s).replace('\n', "\r\n");
+            let (find, replace) = if content.contains("\r\n") && content.contains(&crlf(&e.find)) {
+                (crlf(&e.find), crlf(&e.replace))
             } else {
-                (e.find.clone(), e.replace.clone())
+                (lf(&e.find), lf(&e.replace))
             };
             ensure!(
-                content.matches(&find).count() == 1,
+                content.contains(&find) && lf(content).matches(&lf(&find)).count() == 1,
                 "Expected one matching block in {}",
                 e.path
             );
@@ -179,25 +224,35 @@ pub fn verify(root: &Path, seen: &Changes) -> Result<()> {
     }
     Ok(())
 }
+/// `git diff --check` on the staged tree. Edits keep the line endings of a file, so a CRLF
+/// ending is not trailing whitespace.
+pub fn whitespace(root: &Path) -> Result<()> {
+    let rules = git(
+        root,
+        &["config", "--get", "--default", "", "core.whitespace"],
+    )?;
+    let rules = format!("core.whitespace={rules},cr-at-eol");
+    git(root, &["-c", &rules, "diff", "--cached", "--check"])?;
+    Ok(())
+}
 pub fn stage(root: &Path, seen: &Changes) -> Result<String> {
     for name in seen.keys() {
         git(root, &["add", "--", name])?;
     }
-    git(root, &["diff", "--cached", "--check"])?;
-    let names = git(
-        root,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "--cached",
-            "--name-only",
-            "-z",
-        ],
-    )?;
+    whitespace(root)?;
+    let names = git(root, &["diff", "--cached", "--name-only", "-z"])?;
+    // Git reports paths from the top of the repository.
+    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
     let files = names.split_terminator('\0').collect::<BTreeSet<_>>();
     ensure!(
-        files == seen.keys().map(|s| s.as_str()).collect(),
+        files
+            == seen
+                .keys()
+                .map(|s| format!("{prefix}{s}"))
+                .collect::<BTreeSet<_>>()
+                .iter()
+                .map(|s| s.as_str())
+                .collect(),
         "Staged paths differ from worker outputs"
     );
     ensure!(
@@ -293,6 +348,10 @@ mod tests {
             "a/.env",
             "x:secret",
             "file.",
+            "a/nul.txt",
+            "com2",
+            "src/LPT9.rs",
+            "COM¹",
         ] {
             assert!(safe_path(d, p).is_err(), "{p}");
         }
@@ -304,9 +363,74 @@ mod tests {
         };
         apply(d, std::slice::from_ref(&edit), &mut seen).unwrap();
         assert!(apply(d, &[edit], &mut seen).is_err());
+        for p in ["compile.rs", "com10", "console/lpt.txt"] {
+            assert!(safe_path(d, p).is_ok(), "{p}");
+        }
         verify(d, &seen).unwrap();
         fs::write(d.join("src/a.txt"), "other").unwrap();
         assert!(verify(d, &seen).is_err());
+    }
+    #[test]
+    fn edits_keep_line_endings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.txt");
+        for (text, find, replace, result) in [
+            ("a\r\nb\r\n", "a\nb", "a\nc", "a\r\nc\r\n"),
+            ("a\nb\n", "a\r\nb", "a\r\nc", "a\nc\n"),
+            ("x\r\na\nb\n", "a\nb", "a\nc", "x\r\na\nc\n"),
+            ("a\r\nb\r\n", "\nb", "\nc", "a\r\nc\r\n"),
+            ("a\r\n", "a", "a\nb", "a\r\nb\r\n"),
+            ("a\nb\nx\r\n", "a\nb", "a\nc", "a\nc\nx\r\n"),
+        ] {
+            fs::write(&file, text).unwrap();
+            let edit = Edit {
+                path: "a.txt".into(),
+                find: find.into(),
+                replace: replace.into(),
+            };
+            apply(tmp.path(), &[edit], &mut Changes::new()).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), result);
+        }
+        // The same block with either line ending is ambiguous.
+        fs::write(&file, "a\r\nb\r\na\nb\n").unwrap();
+        let edit = Edit {
+            path: "a.txt".into(),
+            find: "a\nb".into(),
+            replace: "c".into(),
+        };
+        assert!(apply(tmp.path(), &[edit], &mut Changes::new()).is_err());
+    }
+    #[test]
+    fn ownership_ignores_letter_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let edit = |path: &str| Edit {
+            path: path.into(),
+            find: "".into(),
+            replace: "x".into(),
+        };
+        let mut seen = Changes::new();
+        apply(tmp.path(), &[edit("Đơn.txt")], &mut seen).unwrap();
+        let error = apply(tmp.path(), &[edit("đơn.txt")], &mut seen).unwrap_err();
+        assert!(error.to_string().contains("Overlapping"), "{error}");
+    }
+    #[test]
+    #[cfg(windows)]
+    fn one_project_has_one_records_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Project");
+        let base = tmp.path().join("records");
+        fs::create_dir_all(&root).unwrap();
+        let first = records(&base, &root);
+        fs::create_dir_all(&first).unwrap();
+        for spelling in ["PROJECT", "project"] {
+            assert_eq!(records(&base, &tmp.path().join(spelling)), first);
+        }
+        // Records from versions that used the given spelling stay reachable.
+        let other = tmp.path().join("OTHER");
+        fs::create_dir_all(tmp.path().join("other")).unwrap();
+        let old = base.join(hash(other.to_string_lossy().as_bytes()));
+        fs::create_dir_all(&old).unwrap();
+        assert_eq!(records(&base, &other), old);
     }
     #[test]
     fn isolated_git() {

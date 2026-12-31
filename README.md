@@ -32,7 +32,7 @@ Running `kivuno` without a path opens the current folder in full screen. Use `--
 
 ## What gets changed
 
-Code creates a worktree on `kivuno/<run-id>`. The original checkout stays on its current branch. The host accepts scoped text replacements and new files. It rejects file deletion requests, empty replacements, hidden paths, ambiguous matches and overlapping task ownership. Changes stay staged in the worktree unless you enable push. Find the path in the orchestrator log or open the worktree from Records.
+Code creates a worktree on `kivuno/<run-id>`. The original checkout stays on its current branch. A project folder below the top of its repository is edited and tested in the matching folder of the worktree. The host accepts scoped text replacements and new files. It rejects file deletion requests, empty replacements, hidden paths, ambiguous matches and overlapping task ownership. Changes stay staged in the worktree unless you enable push. Find the path in the orchestrator log or open the worktree from Records.
 
 The default check is `git diff --cached --check`. It finds whitespace errors and conflict markers. A run that uses it is reported as **Format checked · no behavioral verification**. Enable **Push** for a run to commit and push the tested tree to its own branch on the displayed GitHub origin. This requires a qualified result from one of the executable test presets. Existing Actions workflows must listen for pushes to `kivuno/**` to deploy. Kivuno does not create deployment credentials, merge into main or edit CI workflows. With an authenticated GitHub CLI it checks matching push runs for about 45 seconds. A successful push alone says nothing about deployment health.
 

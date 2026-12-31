@@ -49,6 +49,9 @@ impl Lab {
         self.base().join("src")
     }
     fn run(&self, id: &str, request: V) -> Result<()> {
+        self.run_in(&self.root(), id, request)
+    }
+    fn run_in(&self, root: &Path, id: &str, request: V) -> Result<()> {
         let mut v = json!({"goal":"do work","mode":"code","accounts":["primary","worker"]});
         for (key, value) in request.as_object().unwrap() {
             v[key] = value.clone();
@@ -56,7 +59,7 @@ impl Lab {
         let dir = self.base().join(id);
         fs::create_dir(&dir)?;
         execute(
-            &self.root(),
+            root,
             &serde_json::from_value(v)?,
             &self.team,
             Journal::new(dir, Arc::new(|_| {})),
@@ -83,6 +86,10 @@ impl Lab {
         assert!(string(&check["text"]).starts_with("NOT VERIFIED"));
         self.counts(id)
     }
+}
+/// A goal that makes the fixture worker propose exactly these edits.
+fn edits(list: V) -> String {
+    format!("<edits>{list}</edits>")
 }
 fn case(body: &str) -> String {
     format!("import os, sys, unittest\nclass T(unittest.TestCase):\n{body}")
@@ -363,5 +370,72 @@ fn research_needs_acceptance_evidence() -> Result<()> {
             .contains("No acceptance evidence")
     );
     assert_eq!(lab.event("2", "complete"), V::Null);
+    Ok(())
+}
+#[test]
+fn project_in_a_subfolder() -> Result<()> {
+    // The repository root has its own passing suite, which is not the declared one.
+    let bad = "    def test_bad(self): self.fail()\n";
+    let lab = Lab::new(&[
+        ("test_outer.py", &case(PASS)),
+        ("app/test_inner.py", &case(bad)),
+        ("lib/test_inner.py", &case(PASS)),
+    ]);
+    let app = lab.root().join("app");
+    let result = lab.run_in(&app, "1", json!({"suite":"python"}));
+    assert!(result.is_err(), "{}", lab.event("1", "check"));
+    let goal = edits(json!([{"path":"new.txt","find":"","replace":"x\n"}]));
+    lab.run_in(
+        &lab.root().join("lib"),
+        "2",
+        json!({"suite":"python","goal":goal,"required":["test_inner.T.test_ok"]}),
+    )?;
+    assert!(lab.base().join("2/work/lib/new.txt").exists());
+    let goal = edits(json!([{"path":"new.txt","find":"x","replace":"y"}]));
+    lab.run_in(
+        &lab.root().join("lib"),
+        "3",
+        json!({"suite":"python","goal":goal,"parent":"2"}),
+    )
+}
+#[test]
+fn crlf_file_passes_the_format_check() -> Result<()> {
+    let lab = Lab::new(&[(".gitattributes", "* -text\n"), ("a.txt", "a\r\nb\r\n")]);
+    let goal = edits(json!([{"path":"a.txt","find":"a\nb","replace":"a\nc"}]));
+    lab.run("1", json!({"suite":"diff","goal":goal}))?;
+    assert_eq!(
+        fs::read_to_string(lab.base().join("1/work/a.txt"))?,
+        "a\r\nc\r\n"
+    );
+    Ok(())
+}
+#[test]
+fn format_defects_are_named() {
+    let lab = Lab::new(&[]);
+    let goal = edits(json!([{"path":"a.txt","find":"","replace":"one \n"}]));
+    let error = lab
+        .run("1", json!({"suite":"diff","goal":goal}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("a.txt:1: trailing whitespace"), "{error}");
+}
+#[test]
+fn long_paths() -> Result<()> {
+    // Fits in the checkout. The copy inside the run folder passes 260 characters.
+    let lab = Lab::new(&[]);
+    let mut room = 257 - lab.root().to_string_lossy().encode_utf16().count();
+    let mut name = String::new();
+    while room > 60 {
+        name += &format!("{}/", "d".repeat(39));
+        room -= 40;
+    }
+    name += &"f".repeat(room);
+    let file = lab.root().join(&name);
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&file, "x\n")?;
+    git(&lab.root(), &["add", "."])?;
+    git(&lab.root(), &["commit", "-m", "deep"])?;
+    lab.run("1", json!({"suite":"diff"}))?;
+    assert!(lab.base().join("1/work").join(name).exists());
     Ok(())
 }

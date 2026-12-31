@@ -316,7 +316,7 @@ fn collect(
         ..Default::default()
     };
     if !suite.functional() {
-        git(root, &["diff", "--cached", "--check"])?;
+        whitespace(root)?;
         r.class = Class::Format;
         r.success = true;
         return Ok(r);
@@ -447,6 +447,7 @@ fn prepare(
                 &wrapper,
                 include_str!("harness/libtest.cmd").replace('\n', "\r\n"),
             )?;
+            let top = git(root, &["rev-parse", "--show-toplevel"])?;
             // JSON string escapes are valid in a TOML basic string.
             c.arg("--config")
                 .arg(format!("target.{host}.runner=[{}]", json!(wrapper)))
@@ -454,7 +455,12 @@ fn prepare(
                 // A target folder shared between checkouts can hold a fresh-looking binary
                 // that was built from another tree.
                 .arg("--target-dir")
-                .arg(root.parent().unwrap_or(root).join("cargo-target"));
+                .arg(
+                    Path::new(&top)
+                        .parent()
+                        .unwrap_or(root)
+                        .join("cargo-target"),
+                );
             if suite.path != "." {
                 c.arg("--manifest-path")
                     .arg(format!("{}/Cargo.toml", suite.path));

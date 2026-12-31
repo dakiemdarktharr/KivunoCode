@@ -1,12 +1,22 @@
 use crate::{engine::*, project::*, provider::*, *};
 use serde_json::json;
 pub fn reply(a: &Account, prompt: &str, resume: &str) -> Result<Answer> {
+    // A goal can carry the exact edits of a single scripted task.
+    let script = prompt
+        .split_once("<edits>")
+        .and_then(|(_, s)| s.split_once("</edits>"));
     let value = if prompt.starts_with("Independent checker") {
         ensure!(resume.is_empty(), "checker reused an author session");
         if prompt.contains("unverified draft") {
             json!({"verdict":"FAIL","observed":"test required"})
         } else {
             json!({"verdict":"PASS","observed":"fixture checked"})
+        }
+    } else if let Some((edits, _)) = script {
+        if prompt.contains("sole orchestrator") {
+            json!({"summary":"scripted","tasks":[{"id":"edit","title":"edit","priority":3,"instruction":"edit","needs":[],"check":"edited","account":"worker"}]})
+        } else {
+            json!({"summary":"edited","edits":serde_json::from_str::<V>(edits)?})
         }
     } else if prompt.contains("sole orchestrator") {
         if prompt.contains("follow up") {
