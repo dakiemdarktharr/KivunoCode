@@ -363,13 +363,10 @@ pub fn execute(
     let cwd = if !coding {
         root.to_owned()
     } else if parent.is_null() {
-        dir.join("work")
+        worktree(root, &dir.join("work"), &branch)?
     } else {
         PathBuf::from(string(&parent["cwd"]))
     };
-    if coding && parent.is_null() {
-        worktree(root, &cwd, &branch)?;
-    }
     let mut config = serde_json::to_value(req)?;
     config["origin"] = json!(origin);
     config["lead"] = json!(lead.id);

@@ -317,9 +317,7 @@ fn main() -> Result<()> {
         .join("KivunoCode")
     };
     let profiles = data.join("profiles");
-    let runs = data
-        .join("projects")
-        .join(project::hash(root.to_string_lossy().as_bytes()));
+    let runs = project::records(&data.join("projects"), &root);
     fs::create_dir_all(&runs)?;
     let event_loop = EventLoopBuilder::<Msg>::with_user_event().build();
     let window = WindowBuilder::new()
