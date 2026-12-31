@@ -472,9 +472,10 @@ Route follow-ups by preserving the responsible task ID and account. Respond only
                 .rev()
                 .find(|e| e["tag"] == "claim" && e["id"] == t.id)
                 .map(|e| string(&e["meta"]["account"]));
-            let owner = team
-                .iter()
-                .find(|a| a.id == previous_owner.as_ref().unwrap_or(&t.account).as_str())
+            let member = |id: &str| team.iter().find(|a| a.id == id);
+            let owner = previous_owner
+                .and_then(|id| member(&id))
+                .or_else(|| member(&t.account))
                 .unwrap_or(&team[(done.len() + idx + 1) % team.len()]);
             let inputs: Vec<_> = t.needs.iter().map(|n| (&done[n], n)).collect();
             let mode = if coding {
@@ -557,9 +558,12 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
                 run.active()?;
                 verify(&cwd, &changes)?;
                 if coding {
-                    apply(&cwd, &candidate.edits, &mut owned)?;
+                    // Record the files that were written before an error too. A follow-up
+                    // stages only what it knows.
+                    let applied = apply(&cwd, &candidate.edits, &mut owned);
                     changes.extend(owned.clone());
                     save(&dir.join("changes.json"), &changes)?;
+                    applied?;
                 }
                 accepted.insert(
                     task.id.clone(),

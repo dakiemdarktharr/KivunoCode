@@ -7,19 +7,21 @@ use std::io::Write;
 
 struct Lab {
     tmp: tempfile::TempDir,
-    team: [Account; 2],
+    team: Vec<Account>,
 }
 impl Lab {
     fn new(files: &[(&str, &str)]) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let lab = Self {
             tmp,
-            team: ["primary", "worker"].map(|id| Account {
-                kind: "fixture".into(),
-                id: id.into(),
-                online: true,
-                ..Default::default()
-            }),
+            team: ["primary", "worker"]
+                .map(|id| Account {
+                    kind: "fixture".into(),
+                    id: id.into(),
+                    online: true,
+                    ..Default::default()
+                })
+                .into(),
         };
         let root = lab.root();
         for (name, text) in files.iter().chain(&[("README.md", "fixture\n")]) {
@@ -485,6 +487,62 @@ fn refused_follow_up_keeps_the_previous_run() -> Result<()> {
     lab.run("3", next)?;
     let files: V = serde_json::from_slice(&fs::read(lab.base().join("3/changes.json"))?)?;
     assert_eq!(files.as_object().unwrap().len(), 2);
+    Ok(())
+}
+#[test]
+fn partly_applied_edits_can_continue() -> Result<()> {
+    let lab = Lab::new(&[("taken", "a file\n")]);
+    let make = |names: &[&str]| {
+        let list = names.iter();
+        edits(
+            list.map(|n| json!({"path":n,"find":"","replace":"one\n"}))
+                .collect(),
+        )
+    };
+    // The second file needs a folder where a file is.
+    let first = json!({"suite":"diff","goal":make(&["a.txt", "taken/b.txt"])});
+    lab.run("1", first).unwrap_err();
+    assert!(lab.base().join("1/work/a.txt").exists());
+    lab.run(
+        "2",
+        json!({"suite":"diff","parent":"1","goal":make(&["c.txt"])}),
+    )?;
+    let staged = git(
+        &lab.base().join("1/work"),
+        &["diff", "--cached", "--name-only"],
+    )?;
+    assert_eq!(staged, "a.txt\nc.txt");
+    Ok(())
+}
+#[test]
+fn plan_chooses_the_profile_when_the_earlier_one_is_gone() -> Result<()> {
+    let mut lab = Lab::new(&[]);
+    let make = |name: &str| edits(json!([{"path":name,"find":"","replace":"one\n"}]));
+    let owner = |lab: &Lab, id: &str| {
+        let rows = events(&lab.base().join(id));
+        let claim = rows
+            .iter()
+            .find(|e| e["id"] == "edit" && e["tag"] == "claim");
+        string(&claim.unwrap()["meta"]["account"])
+    };
+    let everyone = json!(["primary", "former", "other", "worker"]);
+    lab.team[1].id = "former".into();
+    lab.run(
+        "1",
+        json!({"suite":"diff","accounts":everyone,"goal":make("a.txt")}),
+    )?;
+    assert_eq!(owner(&lab, "1"), "former");
+    lab.team[1].id = "other".into();
+    lab.team.push(Account {
+        id: "worker".into(),
+        ..lab.team[0].clone()
+    });
+    // The scripted plan names `worker`.
+    lab.run(
+        "2",
+        json!({"suite":"diff","accounts":everyone,"parent":"1","goal":make("b.txt")}),
+    )?;
+    assert_eq!(owner(&lab, "2"), "worker");
     Ok(())
 }
 #[test]
