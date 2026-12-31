@@ -261,7 +261,8 @@ fn main() -> Result<()> {
     }
     let root = env::current_dir()?;
     let data = if smoke {
-        env::temp_dir().join(format!("kivuno-smoke-{}", now()))
+        // One folder for every smoke test, since a browser profile takes several megabytes.
+        env::temp_dir().join("kivuno-smoke")
     } else {
         PathBuf::from(
             env::var_os("LOCALAPPDATA")
