@@ -81,6 +81,24 @@ class Runner(unittest.TextTestRunner):
         return result
 
 
+def strays(top, others):
+    """Project files that were imported from another checkout than the one under test.
+
+    `pip install -e` puts the original checkout on the import path.
+    """
+    real = lambda p: os.path.normcase(os.path.realpath(p))
+    top = real(top)
+    for module in list(sys.modules.values()):
+        file = getattr(module, "__file__", None)
+        if not isinstance(file, str) or real(file).startswith(top + os.sep):
+            continue
+        for other in map(real, others):
+            path = real(file).removeprefix(other + os.sep)
+            # A virtual environment in the original checkout has no counterpart.
+            if path != real(file) and os.path.exists(os.path.join(top, path)):
+                yield path.replace(os.sep, "/")
+
+
 def main():
     spec = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     here = os.path.dirname(os.path.abspath(__file__))
@@ -97,6 +115,7 @@ def main():
         "discovered": Runner.discovered,
         "outcomes": Outcomes.seen,
         "unfinished": [i for i in Runner.discovered if i not in Outcomes.seen],
+        "strays": sorted(strays(spec["top"], spec["others"])),
     }
     with open(spec["report"], "x", encoding="utf-8") as f:
         json.dump(report, f)

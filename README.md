@@ -32,7 +32,7 @@ Running `kivuno` without a path opens the current folder in full screen. Use `--
 
 ## What gets changed
 
-Code creates a worktree on `kivuno/<run-id>`. The original checkout stays on its current branch. A project folder below the top of its repository is edited and tested in the matching folder of the worktree. The host accepts scoped text replacements and new files. It rejects file deletion requests, empty replacements, hidden paths, ambiguous matches and overlapping task ownership. Changes stay staged in the worktree unless you enable push. Find the path in the orchestrator log or open the worktree from Records.
+Code creates a worktree on `kivuno/<run-id>`. The original checkout stays on its current branch. A project folder below the top of its repository is edited and tested in the matching folder of the worktree. The host accepts scoped text replacements, new files and text for empty files. It rejects file deletion requests, empty replacements, hidden paths, files that Git ignores, names with `~`, ambiguous matches and overlapping task ownership. Changes stay staged in the worktree unless you enable push. Find the path in the orchestrator log or open the worktree from Records.
 
 The default check is `git diff --cached --check`. It finds whitespace errors and conflict markers. A run that uses it is reported as **Format checked · no behavioral verification**. Enable **Push** for a run to commit and push the tested tree to its own branch on the displayed GitHub origin. This requires a qualified result from one of the executable test presets. Existing Actions workflows must listen for pushes to `kivuno/**` to deploy. Kivuno does not create deployment credentials, merge into main or edit CI workflows. With an authenticated GitHub CLI it checks matching push runs for about 45 seconds. A successful push alone says nothing about deployment health.
 
@@ -44,14 +44,17 @@ A run is stopped, and nothing is pushed, when any of these apply.
 
 - No test was discovered, every test was skipped or no test passed.
 - A test failed or raised an error, or the command reported failure.
+- A discovered test has no result, for example because a test ended the process with status 0.
 - A required test is missing, skipped or an expected failure.
 - The interpreter is unavailable or left no structured result.
+- The staged changes have a whitespace error or a conflict marker.
+- A Python test imported a project file from another checkout, as after `pip install -e`.
 - The staged tree or a tracked file changed, or an untracked file was present before the tests.
 
 | Suite | Folder | Test ID |
 | --- | --- | --- |
 | Python | Passed to `unittest discover -s`. The project root does not reach nested folders without packages. | `test_module.TestClass.test_name` |
-| Node | Runs every `.js`, `.cjs` and `.mjs` file below it. A file without a `test()` call does not count as a pass. | `tests/math.js > group > name` |
+| Node | Runs every `.js`, `.cjs` and `.mjs` file below it. The project root runs only the names that `node --test` finds itself, such as `test/` and `*.test.js`. A file without a `test()` call does not count as a pass. | `tests/math.js > group > name` |
 | Cargo | Holds `Cargo.toml`. Doctests must pass but are not counted. A custom harness gives no structured result. | `crate_or_test_target::module::name` |
 
 A Research run has no unit test requirement. Each task must cite a criterion, a source and an observation, which a checker session then reviews. The receipt is labelled as acceptance evidence and cannot authorize a push. Test code runs with your permissions, so this protects against empty or misreported suites and not against hostile code that rewrites its own runner.

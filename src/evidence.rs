@@ -88,6 +88,9 @@ struct Report {
     /// Discovered tests, or whole test files, that ended without a result. A process can
     /// end early with status 0.
     unfinished: Vec<String>,
+    /// Project files that came from another checkout and not from the tested tree.
+    #[serde(default)]
+    strays: Vec<String>,
 }
 impl Report {
     fn note(&mut self, id: String, outcome: Outcome) {
@@ -156,6 +159,11 @@ impl Receipt {
                 "{} discovered tests did not finish: {}",
                 report.unfinished.len(),
                 few.collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if let Some(file) = report.strays.first() {
+            self.problems.push(format!(
+                "The tests imported {file} from another checkout, which does not have the changes. Put the project folder first on sys.path"
             ));
         }
         self.runner = report.runner;
@@ -356,6 +364,12 @@ fn collect(
         ));
         return Ok(r);
     };
+    let top = git(root, &["rev-parse", "--show-toplevel"])?;
+    let checkouts = git(root, &["worktree", "list", "--porcelain"])?;
+    let checkouts = checkouts
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "));
+    let others: Vec<_> = checkouts.filter(|c| *c != top).collect();
     let log = bay.join("output.log");
     let out = fs::File::create(&log)?;
     let child = cmd
@@ -373,13 +387,17 @@ fn collect(
             return Ok(r);
         }
     };
+    let group = Group::of(&child);
     if let Some(mut input) = child.stdin.take()
         && suite.kind == "python"
     {
         // A runner that already exited leaves no report, which is handled below.
-        let _ = write!(input, "{}", json!({"path":suite.path,"report":report}));
+        let _ = write!(
+            input,
+            "{}",
+            json!({"path":suite.path,"report":report,"top":top,"others":others})
+        );
     }
-    let group = Group::of(&child);
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -537,6 +555,7 @@ fn libtest(bay: &Path) -> Result<Report> {
                 _ => bail!("Unreadable libtest log"),
             }
         }
+        let mut done = BTreeSet::new();
         for record in &records {
             let (state, name) = record.rsplit_once(' ').unwrap_or((record, ""));
             let outcome = match state.split([':', ' ']).next().unwrap_or_default() {
@@ -546,6 +565,7 @@ fn libtest(bay: &Path) -> Result<Report> {
                 _ => bail!("Unreadable libtest log"),
             };
             ensure!(!name.is_empty(), "Unreadable libtest log");
+            done.insert(name);
             r.note(format!("{target}::{name}"), outcome);
         }
         // `NAME: test` or `NAME: benchmark`
@@ -554,7 +574,8 @@ fn libtest(bay: &Path) -> Result<Report> {
                 bail!("Unreadable libtest list");
             };
             let id = format!("{target}::{name}");
-            if !r.outcomes.contains_key(&id) {
+            // A library and a program can share the target name.
+            if !done.contains(name) {
                 r.unfinished.push(id.clone());
             }
             r.discovered.push(id);
@@ -755,6 +776,14 @@ mod tests {
         fs::write(&list, "a::b: test\nc: test\nleft: test\nslow: benchmark\n").unwrap();
         let r = libtest(tmp.path()).unwrap();
         assert_eq!(r.unfinished, ["app::left", "app::slow"]);
+        // A library and a program can share a name.
+        let other = tmp.path().join("app-0000000000000000.libtest");
+        fs::write(&other, "ok left\n").unwrap();
+        fs::write(other.with_extension("list"), "left: test\nslow: test\n").unwrap();
+        let mut unfinished = libtest(tmp.path()).unwrap().unfinished;
+        unfinished.sort();
+        assert_eq!(unfinished, ["app::left", "app::slow", "app::slow"]);
+        fs::remove_file(&other).unwrap();
         assert_eq!(r.outcomes["app::a::b"], Outcome::Passed);
         assert_eq!(r.outcomes["app::c"], Outcome::Skipped);
         assert_eq!(r.outcomes["app::d"], Outcome::Failed);

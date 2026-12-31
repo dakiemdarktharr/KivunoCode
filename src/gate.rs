@@ -339,6 +339,57 @@ fn cargo_early_exit() {
         (&json!(3), &json!(1), &json!(2))
     );
 }
+/// `pip install -e` puts the original checkout on the import path.
+#[test]
+fn python_original_checkout() {
+    let test = r#"import subprocess, sys, unittest
+git = ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]
+top = subprocess.check_output(git, text=True, encoding="utf-8").strip()[: -len("/.git")]
+sys.path.append(top + "/src")
+import sample
+class T(unittest.TestCase):
+    def test_one(self): self.assertEqual(sample.one(), 1)
+"#;
+    let lab = Lab::new(&[
+        ("src/sample/__init__.py", "def one(): return 1\n"),
+        ("tests/test_sample.py", test),
+    ]);
+    let goal = edits(json!([
+        {"path":"src/sample/__init__.py","find":"return 1","replace":"return 2"}
+    ]));
+    lab.rejected(
+        "1",
+        json!({"goal":goal,"suite":"python","suite_path":"tests"}),
+        "from another checkout",
+    );
+}
+#[test]
+fn cargo_documentation_tests() -> Result<()> {
+    let manifest = |edition: &str| {
+        format!("[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n")
+    };
+    let lock = "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n";
+    let code = |value: &str| {
+        format!(
+            "/// ```\n/// assert_eq!(sample::one(), {value});\n/// ```\n/// ```\n/// std::process::exit(0);\n/// ```\npub fn one() -> u8 {{ 1 }}\n#[test]\nfn unit() {{}}\n"
+        )
+    };
+    for (id, edition) in [("1", "2021"), ("2", "2024")] {
+        let files = |value: &str| {
+            Lab::new(&[
+                ("Cargo.toml", &*manifest(edition)),
+                ("Cargo.lock", lock),
+                ("src/lib.rs", &*code(value)),
+            ])
+        };
+        let lab = files("1");
+        lab.run(id, json!({"suite":"cargo","required":["sample::unit"]}))?;
+        println!("{edition} {}", lab.counts(id));
+        assert_eq!(lab.counts(id)["passed"], 1);
+        files("2").rejected(id, json!({"suite":"cargo"}), "Test command reported");
+    }
+    Ok(())
+}
 #[test]
 fn format_only() -> Result<()> {
     let lab = Lab::new(&[]);
