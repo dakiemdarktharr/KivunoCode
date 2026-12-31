@@ -85,6 +85,9 @@ struct Report {
     runner: String,
     discovered: Vec<String>,
     outcomes: BTreeMap<String, Outcome>,
+    /// Discovered tests, or whole test files, that ended without a result. A process can
+    /// end early with status 0.
+    unfinished: Vec<String>,
 }
 impl Report {
     fn note(&mut self, id: String, outcome: Outcome) {
@@ -147,6 +150,14 @@ impl Receipt {
             expected_failures: count(Outcome::ExpectedFailure),
             not_run: known.len() - report.outcomes.len(),
         });
+        if !report.unfinished.is_empty() {
+            let few = report.unfinished.iter().take(5).cloned();
+            self.problems.push(format!(
+                "{} discovered tests did not finish: {}",
+                report.unfinished.len(),
+                few.collect::<Vec<_>>().join(", ")
+            ));
+        }
         self.runner = report.runner;
         self.outcomes = report.outcomes;
     }
@@ -439,7 +450,11 @@ fn prepare(
                 .map_err(|_| anyhow::anyhow!("Invalid run folder"))?;
             let mut target = std::ffi::OsString::from("--test-reporter-destination=");
             target.push(report);
-            c.arg("--test")
+            let preload = bay.join("node_exit.cjs");
+            fs::write(&preload, include_str!("harness/node_exit.cjs"))?;
+            c.arg("--require")
+                .arg(preload)
+                .arg("--test")
                 .arg(format!("--test-reporter={url}"))
                 .arg(target);
             if suite.path != "." {
@@ -455,7 +470,7 @@ fn prepare(
                 return Ok(None);
             };
             // Cargo starts each test binary through this wrapper, which asks libtest to
-            // write outcomes to a new file beside it.
+            // write outcomes to a new file beside it and then lists all tests of the binary.
             let wrapper = bay.join("libtest.cmd");
             fs::write(
                 &wrapper,
@@ -524,6 +539,17 @@ fn libtest(bay: &Path) -> Result<Report> {
             };
             ensure!(!name.is_empty(), "Unreadable libtest log");
             r.note(format!("{target}::{name}"), outcome);
+        }
+        // `NAME: test` or `NAME: benchmark`
+        for line in fs::read_to_string(path.with_extension("list"))?.lines() {
+            let Some((name, "test" | "benchmark")) = line.rsplit_once(": ") else {
+                bail!("Unreadable libtest list");
+            };
+            let id = format!("{target}::{name}");
+            if !r.outcomes.contains_key(&id) {
+                r.unfinished.push(id.clone());
+            }
+            r.discovered.push(id);
         }
     }
     ensure!(files > 0, "No libtest logs");
@@ -716,7 +742,11 @@ mod tests {
             "ok a::b\nignored: not now c\nfailed: message d\nfailed e\nfailed: panic did not contain expected string\n      panic message: \"right\"\n expected substring: \"left\" f\nok g\n",
         )
         .unwrap();
+        assert!(libtest(tmp.path()).is_err(), "no list");
+        let list = log.with_extension("list");
+        fs::write(&list, "a::b: test\nc: test\nleft: test\nslow: benchmark\n").unwrap();
         let r = libtest(tmp.path()).unwrap();
+        assert_eq!(r.unfinished, ["app::left", "app::slow"]);
         assert_eq!(r.outcomes["app::a::b"], Outcome::Passed);
         assert_eq!(r.outcomes["app::c"], Outcome::Skipped);
         assert_eq!(r.outcomes["app::d"], Outcome::Failed);
@@ -724,6 +754,9 @@ mod tests {
         assert_eq!(r.outcomes["app::f"], Outcome::Failed);
         assert_eq!(r.outcomes["app::g"], Outcome::Passed);
         assert_eq!(r.outcomes.len(), 6);
+        fs::write(&list, "running 3 tests\n").unwrap();
+        assert!(libtest(tmp.path()).is_err());
+        fs::write(&list, "").unwrap();
         for unreadable in ["ok a b\n", "ok a\nmore b\n", "more b\n", "\n"] {
             fs::write(&log, unreadable).unwrap();
             assert!(libtest(tmp.path()).is_err(), "{unreadable:?}");

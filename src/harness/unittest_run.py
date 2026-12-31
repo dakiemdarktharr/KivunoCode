@@ -15,6 +15,7 @@ RANK = ("passed", "expected_failure", "skipped", "failed", "error")
 
 class Outcomes(unittest.TextTestResult):
     seen = {}
+    skipped_groups = []
 
     def note(self, test, outcome):
         key = getattr(test, "test_case", test).id()
@@ -34,7 +35,11 @@ class Outcomes(unittest.TextTestResult):
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
-        self.note(test, "skipped")
+        if isinstance(test, unittest.TestCase):
+            self.note(test, "skipped")
+        else:
+            # `setUpClass (module.Class)` or `setUpModule (module)` stands for its tests.
+            self.skipped_groups.append(test.id().partition("(")[2].rstrip(")") + ".")
 
     def addExpectedFailure(self, test, err):
         super().addExpectedFailure(test, err)
@@ -69,7 +74,11 @@ class Runner(unittest.TextTestRunner):
 
     def run(self, test):
         Runner.discovered = list(ids(test))
-        return super().run(test)
+        result = super().run(test)
+        for key in Runner.discovered:
+            if key.startswith(tuple(Outcomes.skipped_groups)):
+                Outcomes.seen.setdefault(key, "skipped")
+        return result
 
 
 def main():
@@ -87,6 +96,7 @@ def main():
         "runner": "Python " + sys.version.split()[0],
         "discovered": Runner.discovered,
         "outcomes": Outcomes.seen,
+        "unfinished": [i for i in Runner.discovered if i not in Outcomes.seen],
     }
     with open(spec["report"], "x", encoding="utf-8") as f:
         json.dump(report, f)

@@ -239,6 +239,106 @@ fn python_printed_results_are_ignored() {
         0
     );
 }
+/// An early exit with status 0 leaves tests that nobody ran.
+#[test]
+fn python_early_exit() -> Result<()> {
+    let reject = |name: &str, text: &str, reason: &str| {
+        let lab = Lab::new(&[("test_a.py", &case(PASS)), (name, text)]);
+        lab.rejected("1", json!({"suite":"python"}), reason)
+    };
+    let after = |line: &str| case(&format!("{PASS}    def test_z(self): {line}\n"));
+    let none = "left no structured test results";
+    reject("test_b.py", &after("os._exit(0)"), none);
+    reject("test_b.py", &after("sys.exit(0)"), "1 errors");
+    reject("test_b.py", "import sys\nsys.exit(0)\n", "1 errors");
+    let module = case(PASS) + "def setUpModule(): sys.exit(0)\n";
+    reject("test_b.py", &module, none);
+    // `stop` ends the suite as if it were complete.
+    let stop = case(&format!(
+        "    def run(self, result):\n        super().run(result); result.stop()\n{PASS}    def test_z(self): self.fail()\n"
+    ));
+    let counts = reject("test_b.py", &stop, "did not finish: test_b.T.test_z");
+    assert_eq!(counts["not_run"], 1);
+    // A class that skips itself reports no single test, but nothing is missing.
+    let skip = "    @classmethod\n    def setUpClass(cls): raise unittest.SkipTest('x')\n";
+    let lab = Lab::new(&[
+        ("test_a.py", &case(PASS)),
+        ("test_b.py", &case(&format!("{skip}{PASS}"))),
+    ]);
+    lab.run("1", json!({"suite":"python"}))?;
+    let counts = lab.counts("1");
+    assert_eq!(
+        (
+            &counts["discovered"],
+            &counts["skipped"],
+            &counts["not_run"]
+        ),
+        (&json!(2), &json!(1), &json!(0))
+    );
+    Ok(())
+}
+#[test]
+fn node_early_exit() -> Result<()> {
+    let head = "const {test} = require('node:test');\ntest('one', () => {});\n";
+    let bad = "test('bad', () => { throw 1; });\n";
+    let wait = "await new Promise(r => setTimeout(r, 50));";
+    let good = ("checks/good.js", head);
+    for (name, text) in [
+        (
+            "test",
+            format!("{head}test('two', () => process.exit(0));\n{bad}"),
+        ),
+        (
+            "later",
+            format!("{head}test('two', async () => {{ {wait} process.exit(0); }});\n{bad}"),
+        ),
+        ("top", format!("{head}{bad}process.exit(0);\n")),
+        ("first", format!("process.exit(0);\n{head}{bad}")),
+    ] {
+        let file = format!("checks/{name}.js");
+        let lab = Lab::new(&[good, (&file, &text)]);
+        lab.rejected(
+            "1",
+            json!({"suite":"node","suite_path":"checks"}),
+            &format!("did not finish: {file}"),
+        );
+    }
+    // A helper has no tests, and a script that a test starts can end as it likes.
+    let start = "test('child', () => require('child_process').execFileSync(process.execPath, [require('path').join(__dirname, 'helper.js')]));\n";
+    let lab = Lab::new(&[
+        ("checks/good.js", &format!("{head}{start}")),
+        ("checks/helper.js", "process.exit(0);\n"),
+    ]);
+    lab.run("1", json!({"suite":"node","suite_path":"checks"}))
+}
+#[test]
+fn cargo_early_exit() {
+    let lab = Lab::new(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+        // One thread, so that the first test has a result before the second ends the run.
+        (".cargo/config.toml", "[env]\nRUST_TEST_THREADS = \"1\"\n"),
+        (
+            "src/lib.rs",
+            "#[test]\nfn a() {}\n#[test]\nfn b() { std::process::exit(0) }\n#[test]\nfn c() { panic!() }\n",
+        ),
+    ]);
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"cargo"}),
+        "2 discovered tests did not finish: sample::b, sample::c",
+    );
+    assert_eq!(
+        (&counts["discovered"], &counts["passed"], &counts["not_run"]),
+        (&json!(3), &json!(1), &json!(2))
+    );
+}
 #[test]
 fn format_only() -> Result<()> {
     let lab = Lab::new(&[]);

@@ -1,7 +1,9 @@
 // Host-owned reporter for `node --test`. Node passes structured events and writes the
 // result to a file chosen by Kivuno. Console output from the project is not an input.
 // The host derives all counts and the verdict from the recorded outcomes.
+import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const RANK = ["passed", "expected_failure", "skipped", "failed", "error"];
 
@@ -9,6 +11,8 @@ export default async function* report(events) {
   const outcomes = new Map();
   const empty = [];
   const stack = [];
+  const name = (file) =>
+    path.relative(process.cwd(), file).replaceAll("\\", "/");
   const note = (id, outcome) => {
     const old = outcomes.get(id) ?? outcome;
     outcomes.set(
@@ -25,9 +29,7 @@ export default async function* report(events) {
     if (type !== "test:pass" && type !== "test:fail") continue;
     const node = stack[data.nesting] ?? { children: 0, passed: 0 };
     const parent = stack[data.nesting - 1];
-    const file = data.file
-      ? path.relative(process.cwd(), data.file).replaceAll("\\", "/")
-      : "";
+    const file = data.file ? name(data.file) : "";
     const wrapper =
       data.nesting === 0 &&
       data.file &&
@@ -62,9 +64,16 @@ export default async function* report(events) {
     const names = stack.slice(0, data.nesting).map((n) => n.name);
     note([file, ...names, data.name].join(" > "), outcome);
   }
+  // Written by node_exit.cjs in this folder.
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const early = fs
+    .readdirSync(here)
+    .filter((f) => f.startsWith(`${process.pid}-`) && f.endsWith(".early"))
+    .map((f) => name(fs.readFileSync(path.join(here, f), "utf8")));
   yield JSON.stringify({
     runner: `Node ${process.version}`,
     discovered: [...outcomes.keys(), ...empty],
     outcomes: Object.fromEntries(outcomes),
+    unfinished: early.sort(),
   });
 }
