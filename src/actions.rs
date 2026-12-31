@@ -1,4 +1,4 @@
-use crate::command;
+use crate::{command, process::bounded};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -62,23 +62,22 @@ pub fn monitor(
                 thread::sleep(Duration::from_millis(400));
             }
         }
-        let result = command("gh")
-            .env("GH_PROMPT_DISABLED", "1")
-            .args([
-                "run",
-                "list",
-                "--repo",
-                repo,
-                "--branch",
-                branch,
-                "--commit",
-                sha,
-                "--event",
-                "push",
-                "--json",
-                "headSha,headBranch,workflowName,url,status,conclusion",
-            ])
-            .output()?;
+        let mut gh = command("gh");
+        gh.env("GH_PROMPT_DISABLED", "1").args([
+            "run",
+            "list",
+            "--repo",
+            repo,
+            "--branch",
+            branch,
+            "--commit",
+            sha,
+            "--event",
+            "push",
+            "--json",
+            "headSha,headBranch,workflowName,url,status,conclusion",
+        ]);
+        let result = bounded(&mut gh, stop, Duration::from_secs(30))?;
         ensure!(result.status.success(), "GitHub Actions lookup unavailable");
         let (done, summary) = parse(&result.stdout, sha, branch)?;
         if summary != previous {

@@ -1,10 +1,10 @@
-use crate::{command, save};
+use crate::{command, process::Group, save};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -224,6 +224,10 @@ impl Account {
         } else {
             if login {
                 let mut p = Pipe::open(self.cli().args(["auth", "login", "--claudeai"]))?;
+                // The CLI opens the browser, which must stay open after sign-in.
+                if let Some(group) = p.group.take() {
+                    group.release();
+                }
                 p.stdin.take();
                 p.wait(360)?;
             }
@@ -329,7 +333,7 @@ impl Account {
         }
         let mut p = Pipe::open(&mut c)?;
         report("pid", &p.child.id().to_string());
-        p.stdin.take().unwrap().write_all(prompt.as_bytes())?;
+        p.send(prompt);
         let until = Instant::now() + Duration::from_secs(600);
         let mut ans = Answer {
             model: self.model.clone(),
@@ -405,6 +409,7 @@ struct Pipe {
     child: Child,
     stdin: Option<ChildStdin>,
     rx: Receiver<String>,
+    group: Option<Group>,
 }
 impl Pipe {
     fn open(c: &mut Command) -> Result<Self> {
@@ -413,17 +418,40 @@ impl Pipe {
             .stdin(Stdio::piped())
             .spawn()
             .context("Cannot start official provider CLI. Check PATH.")?;
+        let group = Some(Group::of(&child));
         let output = child.stdout.take().unwrap();
         let stdin = child.stdin.take();
         let (tx, rx) = sync_channel(128);
         thread::spawn(move || {
-            for s in BufReader::new(output).lines().map_while(Result::ok) {
-                if s.len() > 16_000_000 || tx.send(s).is_err() {
+            const LIMIT: u64 = 16_000_000;
+            let mut output = BufReader::new(output);
+            loop {
+                let mut line = vec![];
+                match output.by_ref().take(LIMIT).read_until(b'\n', &mut line) {
+                    Ok(n) if n > 0 && (n as u64) < LIMIT => {}
+                    _ => break,
+                }
+                if tx.send(String::from_utf8_lossy(&line).into()).is_err() {
                     break;
                 }
             }
         });
-        Ok(Self { child, stdin, rx })
+        Ok(Self {
+            child,
+            stdin,
+            rx,
+            group,
+        })
+    }
+    /// Write the whole input without waiting for it. A CLI that does not read must not
+    /// block Stop or the timeout. One that ends early is reported by `next`.
+    fn send(&mut self, text: &str) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let text = text.to_owned();
+            thread::spawn(move || {
+                let _ = stdin.write_all(text.as_bytes());
+            });
+        }
     }
     fn wait(&mut self, seconds: u64) -> Result<()> {
         let end = Instant::now() + Duration::from_secs(seconds);
@@ -474,7 +502,39 @@ impl Pipe {
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
+        self.group.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A stand-in for a provider CLI.
+    fn fake(script: &str) -> Pipe {
+        Pipe::open(command("python").args(["-c", script])).unwrap()
+    }
+    #[test]
+    fn stop_reaches_a_cli_that_ignores_its_input() {
+        let mut p = fake("import time; print('{\"ready\":1}', flush=True); time.sleep(300)");
+        let until = Instant::now() + Duration::from_secs(120);
+        assert_eq!(p.next(until, None).unwrap()["ready"], 1);
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            p.send(&"x".repeat(1 << 20));
+            let error = p.next(until, Some(&AtomicBool::new(true))).unwrap_err();
+            tx.send(error.to_string()).unwrap();
+        });
+        let error = rx.recv_timeout(Duration::from_secs(20));
+        assert_eq!(error.as_deref(), Ok("Stopped by user"));
+    }
+    #[test]
+    fn unreadable_output_is_skipped() {
+        let p = fake(
+            "import sys; sys.stdout.buffer.write(b'warning \\xff\\n{\"text\":\"\\xc4\\x90\"}\\n')",
+        );
+        let v = p.next(Instant::now() + Duration::from_secs(120), None);
+        assert_eq!(v.unwrap()["text"], "Đ");
     }
 }

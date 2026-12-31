@@ -620,7 +620,7 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
                 git(&cwd, &["rev-parse", "HEAD^{tree}"])? != tree,
                 "No edits to publish"
             );
-            let sha = publish(&cwd, &branch, &req.repo, &receipt, &dir)?;
+            let sha = publish(&cwd, &branch, &req.repo, &receipt, &dir, stop)?;
             run.event(
                 "host",
                 "push",

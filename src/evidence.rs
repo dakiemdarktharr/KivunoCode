@@ -1,6 +1,6 @@
 //! Host evidence. A test run counts only when Kivuno's own runner or reporter recorded
 //! the outcome of each test. Exit codes and console text cannot establish that tests ran.
-use crate::{command, now, project::*};
+use crate::{command, now, process::Group, project::*};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
@@ -368,18 +368,22 @@ fn collect(
         // A runner that already exited leaves no report, which is handled below.
         let _ = write!(input, "{}", json!({"path":suite.path,"report":report}));
     }
+    let group = Group::of(&child);
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if stop.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(600) {
+            drop(group);
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Test stopped. Inspect subprocesses before retrying.")
+            bail!("Test stopped")
         }
         thread::sleep(Duration::from_millis(150));
     };
+    // Whatever the tests left running could still write to the tree that they tested.
+    drop(group);
     r.exit = status.to_string();
     r.success = status.success();
     r.log = tail(&log, 4000)?;
@@ -591,6 +595,7 @@ mod tests {
                 "org/repo",
                 receipt,
                 self.tmp.path(),
+                &AtomicBool::new(false),
             )
         }
         fn pushed(&self) -> Option<String> {
@@ -723,6 +728,89 @@ mod tests {
             fs::write(&log, unreadable).unwrap();
             assert!(libtest(tmp.path()).is_err(), "{unreadable:?}");
         }
+    }
+    /// A test that starts a process which keeps writing `beat`, then runs `last`.
+    fn helper(b: &Bench, last: &str) -> std::path::PathBuf {
+        let beat = b.tmp.path().join("beat");
+        let child = "import sys, time\nwhile True:\n    open(sys.argv[1], 'a').write('x')\n    time.sleep(0.05)\n";
+        let body = format!(
+            "import os, subprocess, sys, time, unittest\nBEAT = {}\nclass T(unittest.TestCase):\n    def test_ok(self):\n        subprocess.Popen([sys.executable, '-c', {}, BEAT])\n        while not os.path.exists(BEAT): time.sleep(0.05)\n        {last}\n",
+            json!(beat),
+            json!(child)
+        );
+        fs::write(b.root().join("checks/test_one.py"), body).unwrap();
+        git(&b.root(), &["add", "."]).unwrap();
+        beat
+    }
+    fn quiet(beat: &Path) {
+        let size = || fs::metadata(beat).unwrap().len();
+        let before = size();
+        thread::sleep(Duration::from_secs(2));
+        assert_eq!(size(), before, "a process survived the check");
+    }
+    #[test]
+    fn stopped_tests_leave_no_process() {
+        let b = Bench::new();
+        let beat = helper(&b, "time.sleep(300)");
+        let suite = Suite::new(&b.root(), "python", "checks", &[], 1).unwrap();
+        let stop = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                let end = Instant::now() + Duration::from_secs(120);
+                while !beat.exists() && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            let r = check(&b.root(), &suite, &b.tree(), &stop, b.tmp.path());
+            assert!(r.unwrap_err().to_string().contains("Test stopped"));
+        });
+        quiet(&beat);
+    }
+    #[test]
+    fn finished_tests_leave_no_process() {
+        let b = Bench::new();
+        let beat = helper(&b, "pass");
+        b.check("python", "python").qualify(&b.tree()).unwrap();
+        quiet(&beat);
+    }
+    #[test]
+    fn stop_ends_a_waiting_push() {
+        let b = Bench::new();
+        let receipt = b.check("python", "python");
+        let mark = b.tmp.path().join("waiting");
+        let wait = format!(
+            "touch '{}'; sleep 300 #",
+            mark.to_string_lossy().replace('\\', "/")
+        );
+        git(&b.root(), &["config", "core.sshCommand", &wait]).unwrap();
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        thread::scope(|s| {
+            s.spawn(|| {
+                while !mark.exists() && start.elapsed() < Duration::from_secs(120) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            let error = publish(
+                &b.root(),
+                "kivuno/test",
+                "org/repo",
+                &receipt,
+                b.tmp.path(),
+                &stop,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("Push outcome unknown"),
+                "{error}"
+            );
+        });
+        assert!(start.elapsed() < Duration::from_secs(200));
+        let push: V =
+            serde_json::from_slice(&fs::read(b.tmp.path().join("push.json")).unwrap()).unwrap();
+        assert_eq!(push["outcome"], "unknown");
     }
     #[test]
     fn log_tail() {

@@ -1,4 +1,4 @@
-use crate::{command, evidence::Receipt, save};
+use crate::{command, evidence::Receipt, process::bounded, save};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -6,20 +6,28 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::AtomicBool,
+    time::Duration,
 };
 
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = command("git")
-        .current_dir(dir)
+    text(args, git_command(dir, args).output()?)
+}
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut c = command("git");
+    c.current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["-c", "core.hooksPath=NUL", "-c", "commit.gpgSign=false"])
         // Run folders are deep enough to push repository paths past 260 characters.
         .args(["-c", "core.longpaths=true", "-c", "core.quotepath=false"])
-        .args(args)
-        .output()?;
+        .args(args);
+    c
+}
+fn text(args: &[&str], out: Output) -> Result<String> {
     if !out.status.success() {
         // `diff --check` explains itself on standard output.
         let text = [out.stderr, out.stdout].concat();
@@ -296,6 +304,7 @@ pub fn publish(
     repo: &str,
     receipt: &Receipt,
     dir: &Path,
+    stop: &AtomicBool,
 ) -> Result<String> {
     let tree = git(root, &["write-tree"])?;
     receipt.qualify(&tree)?;
@@ -320,10 +329,15 @@ pub fn publish(
         &receipt,
         &serde_json::json!({"repo":repo,"sha":sha,"branch":branch,"outcome":"unknown"}),
     )?;
-    git(
-        root,
-        &["push", "origin", &format!("{sha}:refs/heads/{branch}")],
-    )?;
+    // A push can wait forever, for example on a host key question in a hidden console.
+    let args = ["push", "origin", &format!("{sha}:refs/heads/{branch}")];
+    let out = bounded(
+        &mut git_command(root, &args),
+        stop,
+        Duration::from_secs(600),
+    )
+    .context("Push outcome unknown. Check the branch on GitHub")?;
+    text(&args, out)?;
     save(
         &receipt,
         &serde_json::json!({"repo":repo,"sha":sha,"branch":branch,"outcome":"pushed"}),
@@ -468,7 +482,17 @@ mod tests {
         .unwrap();
         assert!(!root.join("demo.txt").exists());
         assert!(!stage(&work, &seen).unwrap().is_empty());
-        assert!(publish(&work, "kivuno/test", "org/repo", &Receipt::default(), d).is_err());
+        assert!(
+            publish(
+                &work,
+                "kivuno/test",
+                "org/repo",
+                &Receipt::default(),
+                d,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
         assert!(!d.join("push.json").exists());
     }
 }
