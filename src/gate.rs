@@ -3,6 +3,7 @@
 //! Requests are JSON so that this file also compiles against older revisions.
 use crate::{engine::*, project::*, provider::*, *};
 use serde_json::json;
+use std::io::Write;
 
 struct Lab {
     tmp: tempfile::TempDir,
@@ -99,6 +100,19 @@ const SKIP: &str = "    @unittest.skip('later')\n    def test_skip(self): self.f
 const FOLDER: &str = "skills/megazerg/tests";
 const FILE: &str = "skills/megazerg/tests/test_sample.py";
 
+/// The script of the window, against a stand-in for the page.
+#[test]
+fn page_script() {
+    let out = command("node")
+        .args(["--test", "ui/app.test.mjs"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
 #[test]
 fn python_empty_root() {
     // Root discovery does not reach this folder. Python 3.10 and 3.11 still exit 0.

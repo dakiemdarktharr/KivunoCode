@@ -52,6 +52,11 @@ const status = (a) =>
     : a.online
       ? "Connected"
       : "Offline";
+const label = (t) => (t.model || t.owner || "") + " · P" + t.priority;
+// Tasks that did not pass stay open when a run has ended.
+const settle = () => {
+  for (const t of tasks.values()) if (t.status !== "pass") t.status = "blocked";
+};
 const stats = (rows) =>
   rows.reduce(
     (r, e) => {
@@ -218,6 +223,17 @@ function sidebar() {
             : "Ready",
       );
 }
+// During a run the button stops it, or queues a message that has been typed.
+function sender() {
+  const stop = busy && !$("#prompt").value.trim();
+  $("#send").innerHTML = ico(stop ? "square" : "arrow-up");
+  $("#send").classList.toggle("stop", stop);
+  $("#send").title = stop
+    ? "Stop workflow"
+    : busy
+      ? "Queue message"
+      : "Review and run · Ctrl Enter";
+}
 function lead() {
   const value = active?.lead || $("#leader").value;
   $("#leader").innerHTML =
@@ -235,9 +251,7 @@ function lead() {
     : active
       ? `Continue with ${account(active.lead)?.label || "saved orchestrator"}`
       : "";
-  $("#send").innerHTML = ico(busy ? "square" : "arrow-up");
-  $("#send").classList.toggle("stop", busy);
-  $("#send").title = busy ? "Stop workflow" : "Review and run · Ctrl Enter";
+  sender();
   if (!events.length)
     $("#conversation").innerHTML =
       `<div class="welcome"><div class="emblem">${ico("workflow")}</div><h2>${profiles.some((a) => a.online) ? "What are we building?" : "Connect your first agent"}</h2><p>${profiles.some((a) => a.online) ? "Give the orchestrator a goal. Follow each assignment in its own pane and review the evidence here." : "Add a Codex or Claude Code subscription to start a workflow. You can use the terminal right away."}</p>${profiles.some((a) => a.online) ? btn("compose", "message-square", "Describe a goal", "", "outline") : btn("add", "plus", "Add subscription", "", "primary")}${btn("keys", "keyboard", "Keyboard shortcuts", "", "muted")}</div>`;
@@ -261,6 +275,8 @@ function entry(e, full = false) {
     }[e.tag] || e.tag;
   return `<div class="entry ${esc(e.tag)}"><div class="title"><span class="${e.tag === "blocked" ? "bad" : ["pass", "complete", "plan"].includes(e.tag) ? "good" : ""}">${full ? esc(e.id) + " / " : ""}${esc(title)}</span><time>${time(e.at)}</time></div><pre>${esc(e.text)}</pre>${e.meta?.model ? `<small>${esc(e.meta.model)}</small>` : ""}</div>`;
 }
+// This lays out the page, so a saved run does it once and not for each event.
+const latest = (el) => (el.scrollTop = el.scrollHeight);
 function append(e, replay = false) {
   if (!events.length) $("#conversation").innerHTML = "";
   events.push(e);
@@ -287,12 +303,11 @@ function append(e, replay = false) {
     }
     if (e.tag === "pass") t.status = "pass";
     if (e.tag === "usage") t.model = e.meta.model;
-    t.el.querySelector(".bar small").textContent =
-      (t.model || t.owner || "") + " · P" + t.priority;
+    t.el.querySelector(".bar small").textContent = label(t);
     const feed = t.el.lastElementChild;
     if (!["task", "pid"].includes(e.tag)) {
       feed.insertAdjacentHTML("beforeend", entry(e));
-      feed.scrollTop = feed.scrollHeight;
+      if (!replay) latest(feed);
     }
   }
   if (
@@ -314,7 +329,7 @@ function append(e, replay = false) {
       "beforeend",
       entry(e, e.tag === "pass" || e.tag === "check"),
     );
-    c.scrollTop = c.scrollHeight;
+    if (!replay) latest(c);
   }
   if (!replay) {
     sidebar();
@@ -324,6 +339,7 @@ function append(e, replay = false) {
   }
 }
 function show(key) {
+  const from = page;
   page = key;
   $("#desk").hidden = !["desk", "lead"].includes(key);
   $("#detail").hidden = !$("#desk").hidden;
@@ -333,6 +349,9 @@ function show(key) {
   lead();
   layout();
   detail();
+  // A hidden pane cannot scroll.
+  if (key === "desk" && from !== "desk")
+    for (const t of tasks.values()) latest(t.el.lastElementChild);
   if (key === "lead") $("#prompt").focus();
 }
 function detail() {
@@ -428,7 +447,16 @@ function add(kind) {
   $("#kind").value = kind || "codex";
   $("#label").focus();
 }
-let queued = null;
+let queued = null,
+  draft = "",
+  last = null;
+// Put a goal back in the box, above text that was typed since.
+function restore(goal) {
+  const typed = $("#prompt").value.trim();
+  $("#prompt").value = [goal, typed !== goal && typed]
+    .filter(Boolean)
+    .join("\n\n");
+}
 function prepare() {
   if (queued) return toast("One follow-up is already queued.");
   if (!profiles.some((a) => a.online)) return add();
@@ -578,7 +606,7 @@ document.addEventListener("click", (e) => {
     case "priority": {
       const t = tasks.get(id);
       t.priority = (t.priority % 3) + 1;
-      t.el.querySelector(".bar small").textContent = `P${t.priority}`;
+      t.el.querySelector(".bar small").textContent = label(t);
       sidebar();
       layout();
       break;
@@ -620,8 +648,10 @@ document.addEventListener("click", (e) => {
       if (busy) {
         if ($("#prompt").value.trim()) prepare();
         else {
+          if (queued) restore(queued.goal);
           queued = null;
           send("stop");
+          lead();
           toast("Stopping active turns…");
         }
       } else prepare();
@@ -639,7 +669,7 @@ document.addEventListener("click", (e) => {
     case "keys":
       dialog(
         "Keyboard shortcuts",
-        "<pre>Ctrl Shift T    New terminal\nCtrl Shift N    New workflow window\nCtrl Shift K    Orchestrator\nCtrl Enter      Review goal or queue follow-up\nF11             Full screen\nEscape          Restore pane or close dialog</pre>",
+        "<pre>Ctrl Shift T    New terminal\nCtrl Shift N    New workflow window\nCtrl Shift K    Orchestrator\nCtrl Enter      Review goal or queue follow-up\nF11             Full screen\nEscape          Restore pane or close dialog, outside a terminal</pre>",
         "dismiss",
         "Done",
       );
@@ -652,7 +682,7 @@ document.addEventListener(
     if (modal.open) return;
     const k = e.key.toUpperCase();
     if (k === "F11") send("fullscreen");
-    else if (k === "ESCAPE") {
+    else if (k === "ESCAPE" && !e.target.closest?.(".surface")) {
       zoom = "";
       show("desk");
     } else if (e.ctrlKey && e.shiftKey && k === "N") newWindow();
@@ -665,16 +695,7 @@ document.addEventListener(
   },
   true,
 );
-$("#prompt").oninput = () => {
-  if (busy) {
-    $("#send").innerHTML = ico(
-      $("#prompt").value.trim() ? "arrow-up" : "square",
-    );
-    $("#send").title = $("#prompt").value.trim()
-      ? "Queue message"
-      : "Stop workflow";
-  }
-};
+$("#prompt").oninput = sender;
 window.receive = (m) => {
   switch (m.type) {
     case "init":
@@ -688,8 +709,9 @@ window.receive = (m) => {
       newTerm();
       break;
     case "pty": {
-      const bytes = new Uint8Array(m.bytes);
-      terms.get(m.id)?.term.write(bytes);
+      const bytes = Uint8Array.from(atob(m.bytes), (c) => c.charCodeAt(0));
+      // The shell waits for this answer when it prints faster than the pane draws.
+      terms.get(m.id)?.term.write(bytes, () => send("drawn", { id: m.id }));
       if (info.smoke) {
         smokeText += new TextDecoder().decode(bytes);
         if (
@@ -724,12 +746,16 @@ window.receive = (m) => {
       reset();
       active = m.run;
       for (const e of m.events) append(e, true);
+      settle();
       show("lead");
+      latest($("#conversation"));
       break;
     case "running":
+      last = active;
       reset();
       busy = true;
-      $("#prompt").value = "";
+      $("#prompt").value = draft;
+      draft = "";
       show("desk");
       $("#conversation").innerHTML =
         '<p class="muted">Checking subscriptions…</p>';
@@ -751,9 +777,12 @@ window.receive = (m) => {
       for (const a of profiles.filter((a) => a.online))
         if (!queued) send("refresh", { id: a.id });
       runs = m.history;
-      for (const t of tasks.values())
-        if (t.status !== "pass") t.status = "blocked";
-      if (!active) $("#prompt").value = pending;
+      settle();
+      if (!active) {
+        // The host refused before the run began. The next try continues the same run.
+        active = last;
+        restore(pending);
+      }
       if (events.at(-1)?.tag === "blocked")
         toast("Workflow paused. Review the orchestrator log.");
       sidebar();
@@ -763,10 +792,12 @@ window.receive = (m) => {
         const next = queued;
         queued = null;
         if (events.at(-1)?.tag === "complete") {
-          pending = next.goal;
+          // The host can refuse the run. The text leaves the box when it starts.
+          draft = $("#prompt").value;
+          pending = $("#prompt").value = next.goal;
           send("run", { ...next, parent: active.run });
         } else {
-          $("#prompt").value = next.goal;
+          restore(next.goal);
           toast("Follow-up held. Review the blocked run.");
         }
       }

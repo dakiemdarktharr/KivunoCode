@@ -525,8 +525,16 @@ h3 {
   color: #ff9b92;
 }
 .entry {
+  /* A run has hundreds of outputs. Lay out the ones in view. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 60px;
   margin: 0 0 16px;
   flex-shrink: 0;
+}
+/* The newest ones need their real height, or the pane does not reach its end. */
+.feed > .entry:nth-last-child(-n + 40),
+#conversation > .entry:nth-last-child(-n + 40) {
+  content-visibility: visible;
 }
 .entry time {
   margin-left: auto;

@@ -50,7 +50,9 @@ pub fn profiles(dir: &Path) -> Vec<Account> {
 }
 pub fn new(dir: &Path, kind: &str, label: &str, model: &str) -> Result<Account> {
     ensure!(
-        matches!(kind, "codex" | "claude") && !label.trim().is_empty() && label.len() <= 72,
+        matches!(kind, "codex" | "claude")
+            && !label.trim().is_empty()
+            && label.chars().count() <= 72,
         "Choose a provider and short profile name"
     );
     ensure!(

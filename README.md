@@ -28,7 +28,7 @@ Running `kivuno` without a path opens the current folder in full screen. Use `--
 | Ctrl Shift K | Focus the orchestrator |
 | Ctrl Enter | Review a goal or queue a follow-up |
 | F11 | Toggle full screen |
-| Escape | Restore the pane layout |
+| Escape | Restore the pane layout. In a terminal it goes to the program there. |
 
 ## What gets changed
 

@@ -145,6 +145,8 @@ fn limits_and_profile_isolation() -> Result<()> {
     assert!(!a.ready());
     a.limits = json!({"allowed":false});
     assert!(!a.ready());
+    // The dialog accepts 40 characters, which take up to three bytes each.
+    assert!(new(tmp.path(), "claude", &"ả".repeat(40), "").is_ok());
     assert!(new(tmp.path(), "shell", "third", "").is_err());
     Ok(())
 }

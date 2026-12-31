@@ -5,16 +5,16 @@ mod evidence;
 mod process;
 mod project;
 mod provider;
+mod shell;
 
 use anyhow::{Context, Result, ensure};
 use engine::{Journal, Request, SendUi};
-use portable_pty::{CommandBuilder, PtySize};
 use provider::{Account, string};
 use serde_json::{Value as V, json};
+use shell::Shell;
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -61,58 +61,6 @@ fn page() -> String {
         .replace("/*FIT*/", include_str!("../vendor/addon-fit.js"))
         .replace("/*ICONS*/", include_str!("../vendor/icons.js"))
         .replace("/*APP*/", include_str!("../ui/app.js"))
-}
-struct Shell {
-    master: Box<dyn portable_pty::MasterPty + Send>,
-    input: Box<dyn Write + Send>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
-}
-impl Drop for Shell {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-fn size(v: &V) -> PtySize {
-    PtySize {
-        rows: v["rows"].as_u64().unwrap_or(24).clamp(2, 300) as u16,
-        cols: v["cols"].as_u64().unwrap_or(90).clamp(5, 500) as u16,
-        pixel_width: 0,
-        pixel_height: 0,
-    }
-}
-impl Shell {
-    fn start(id: String, cwd: &Path, v: &V, ui: SendUi) -> Result<Self> {
-        let p = portable_pty::native_pty_system().openpty(size(v))?;
-        let mut cmd = CommandBuilder::new(if cfg!(windows) {
-            "powershell.exe"
-        } else {
-            "/bin/sh"
-        });
-        if cfg!(windows) {
-            cmd.args(["-NoLogo", "-NoProfile"]);
-        }
-        cmd.cwd(cwd);
-        let child = p.slave.spawn_command(cmd)?;
-        drop(p.slave);
-        let mut read = p.master.try_clone_reader()?;
-        let input = p.master.take_writer()?;
-        thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = read.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                ui(json!({"type":"pty","id":id,"bytes":&buf[..n]}));
-            }
-            ui(json!({"type":"exit","id":id}));
-        });
-        Ok(Self {
-            master: p.master,
-            input,
-            child,
-        })
-    }
 }
 enum Msg {
     Input(V),
@@ -206,12 +154,17 @@ impl Host {
             }
             "write" => {
                 if let Some(s) = self.shells.get_mut(&id) {
-                    s.input.write_all(string(&v["text"]).as_bytes())?;
+                    s.write(&string(&v["text"]))?;
                 }
             }
             "resize" => {
                 if let Some(s) = self.shells.get(&id) {
-                    s.master.resize(size(&v))?;
+                    s.resize(&v)?;
+                }
+            }
+            "drawn" => {
+                if let Some(s) = self.shells.get(&id) {
+                    s.drawn();
                 }
             }
             "close" => {

@@ -1,0 +1,250 @@
+// Runs app.js against a small stand-in for the page. `cargo test` starts this file.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+
+const source = readFileSync(new URL("app.js", import.meta.url), "utf8");
+
+class Element {
+  dataset = {};
+  style = {};
+  value = "";
+  innerHTML = "";
+  textContent = "";
+  open = false;
+  scrolls = 0;
+  scrollHeight = 0;
+  set scrollTop(_) {
+    this.scrolls++;
+  }
+  parts = new Map();
+  classes = new Set();
+  classList = {
+    toggle: (name, on) =>
+      on ? this.classes.add(name) : this.classes.delete(name),
+  };
+  querySelector(name) {
+    if (!this.parts.has(name)) this.parts.set(name, new Element());
+    return this.parts.get(name);
+  }
+  get lastElementChild() {
+    return this.querySelector(":last-child");
+  }
+  insertAdjacentHTML(_, html) {
+    this.innerHTML += html;
+  }
+  append() {}
+  remove() {}
+  focus() {}
+  select() {}
+  showModal() {
+    this.open = true;
+  }
+  close() {
+    this.open = false;
+  }
+}
+
+function page() {
+  const sent = [],
+    written = [],
+    handlers = {},
+    root = new Element();
+  class Terminal {
+    cols = 90;
+    rows = 24;
+    loadAddon() {}
+    open() {}
+    onData() {}
+    onResize() {}
+    attachCustomKeyEventHandler() {}
+    focus() {}
+    write(data, drawn) {
+      written.push({ data, drawn });
+    }
+  }
+  const window = { ipc: { postMessage: (m) => sent.push(JSON.parse(m)) } };
+  const context = vm.createContext({
+    window,
+    icons: {},
+    Terminal,
+    FitAddon: { FitAddon: class { fit() {} } },
+    ResizeObserver: class { observe() {} },
+    document: {
+      querySelector: (s) => root.querySelector(s),
+      querySelectorAll: (s) => (s === ".member:checked" ? [{ value: "a" }] : []),
+      createElement: () => new Element(),
+      addEventListener: (type, f) => (handlers[type] = f),
+    },
+    atob,
+    setTimeout: () => 0,
+    clearTimeout() {},
+    setInterval() {},
+  });
+  vm.runInContext(source, context);
+  const p = {
+    sent,
+    written,
+    $: (s) => root.querySelector(s),
+    read: (code) => vm.runInContext(code, context),
+    receive: (m) => window.receive(m),
+    event: (id, tag, meta = null) =>
+      window.receive({ type: "event", data: { at: 1, id, tag, text: "", meta } }),
+    click: (op, id) =>
+      handlers.click({ target: { closest: () => ({ dataset: { do: op, id } }) } }),
+    key(key, terminal) {
+      let kept = true;
+      handlers.keydown({
+        key,
+        target: { closest: () => (terminal ? {} : null) },
+        preventDefault: () => (kept = false),
+        stopPropagation: () => (kept = false),
+      });
+      return kept;
+    },
+    /** Start a run, type a follow-up and queue it. */
+    queue() {
+      p.receive({ type: "running" });
+      p.event("lead", "user", run);
+      p.$("#prompt").value = "next goal";
+      p.click("run");
+      p.$("#consent").checked = true;
+      p.click("dispatch");
+      assert.equal(p.$("#prompt").value, "");
+      sent.length = 0;
+    },
+  };
+  p.receive({
+    type: "init",
+    root: "D:\\project",
+    accounts: [{ id: "a", kind: "codex", label: "A", online: true }],
+    history: [],
+  });
+  return p;
+}
+const run = { run: "1", goal: "g", mode: "research", lead: "a", cwd: "D:\\w" };
+
+test("terminal output is decoded and confirmed", () => {
+  const p = page();
+  const data = Buffer.from("Đã xong ✓\r\n");
+  p.receive({ type: "pty", id: "shell.1", bytes: data.toString("base64") });
+  assert.deepEqual(Buffer.from(p.written[0].data), data);
+  assert.equal(p.sent.at(-1).op, "open");
+  p.written[0].drawn();
+  assert.deepEqual(p.sent.at(-1), { op: "drawn", id: "shell.1" });
+});
+test("Escape belongs to the program in a terminal", () => {
+  const p = page();
+  assert.equal(p.key("Escape", true), true);
+  assert.equal(p.key("Escape", false), false);
+  assert.equal(p.key("F11", true), false);
+});
+test("the send button follows the text during a run", () => {
+  const p = page();
+  p.receive({ type: "running" });
+  p.event("lead", "user", run);
+  assert.equal(p.$("#send").title, "Stop workflow");
+  p.$("#prompt").value = "next";
+  p.$("#prompt").oninput();
+  p.event("lead", "plan");
+  assert.equal(p.$("#send").title, "Queue message");
+  assert.equal(p.$("#send").classes.has("stop"), false);
+});
+test("a refused follow-up stays in the box", () => {
+  const p = page();
+  p.queue();
+  p.event("lead", "complete", {});
+  p.receive({ type: "idle", history: [] });
+  assert.equal(p.sent.at(-1).op, "run");
+  assert.equal(p.sent.at(-1).parent, "1");
+  p.receive({ type: "error", text: "Wait for connection checks" });
+  assert.equal(p.$("#prompt").value, "next goal");
+  p.receive({ type: "running" });
+  assert.equal(p.$("#prompt").value, "");
+});
+test("a follow-up that did not begin still belongs to its run", () => {
+  const p = page();
+  p.receive({ type: "load", run, events: [] });
+  const attempt = () => {
+    p.$("#prompt").value = "next goal";
+    p.click("run");
+    p.$("#consent").checked = true;
+    p.click("dispatch");
+    return p.sent.at(-1);
+  };
+  assert.equal(attempt().parent, "1");
+  p.receive({ type: "running" });
+  p.event("host", "blocked");
+  p.receive({ type: "idle", history: [] });
+  assert.equal(p.$("#prompt").value, "next goal");
+  assert.equal(attempt().parent, "1");
+});
+test("Stop returns the queued follow-up", () => {
+  const p = page();
+  p.queue();
+  p.click("run");
+  assert.deepEqual(p.sent, [{ op: "stop" }]);
+  assert.equal(p.$("#prompt").value, "next goal");
+  p.event("lead", "complete", {});
+  p.receive({ type: "idle", history: [] });
+  assert.equal(p.sent.some((m) => m.op === "run"), false);
+});
+test("text typed after a queued follow-up is kept", () => {
+  const p = page();
+  p.queue();
+  p.$("#prompt").value = "a later idea";
+  p.event("lead", "complete", {});
+  p.receive({ type: "idle", history: [] });
+  assert.equal(p.sent.at(-1).goal, "next goal");
+  p.receive({ type: "running" });
+  assert.equal(p.$("#prompt").value, "a later idea");
+});
+test("a held follow-up joins text typed since", () => {
+  const p = page();
+  p.queue();
+  p.$("#prompt").value = "a later idea";
+  p.event("lead", "blocked", {});
+  p.receive({ type: "idle", history: [] });
+  assert.equal(p.$("#prompt").value, "next goal\n\na later idea");
+});
+test("a saved run scrolls once", () => {
+  const p = page();
+  const at = (id, tag, meta) => ({ at: 1, id, tag, text: "", meta });
+  const events = [
+    at("lead", "user", run),
+    at("one", "task", { priority: 3, instruction: "i", check: "c" }),
+  ];
+  for (let i = 0; i < 50; i++)
+    events.push(at("one", "output"), at("lead", "plan"));
+  p.receive({ type: "load", run, events });
+  const feed = p.read('tasks.get("one").el').lastElementChild;
+  assert.equal(p.$("#conversation").scrolls, 1);
+  assert.equal(feed.scrolls, 0);
+  p.click("tab", "desk");
+  assert.equal(feed.scrolls, 1);
+  p.event("one", "output");
+  assert.equal(feed.scrolls, 2);
+});
+test("a saved run shows no running task", () => {
+  const p = page();
+  const at = (id, tag, meta) => ({ at: 1, id, tag, text: "", meta });
+  const task = { priority: 3, instruction: "i", check: "c" };
+  p.receive({
+    type: "load",
+    run,
+    events: [
+      at("lead", "user", run),
+      at("one", "task", task),
+      at("two", "task", task),
+      at("one", "claim", { account: "a" }),
+      at("two", "pass", {}),
+    ],
+  });
+  assert.equal(
+    p.read("[...tasks.values()].map((t) => t.status).join()"),
+    "blocked,pass",
+  );
+  p.click("priority", "one");
+  assert.equal(p.read('tasks.get("one").el').querySelector(".bar small").textContent, "A · P1");
+});
