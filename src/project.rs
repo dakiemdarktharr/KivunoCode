@@ -119,7 +119,9 @@ fn device(lower: &str) -> bool {
             matches!(n.next(), Some('1'..='9' | '¹' | '²' | '³')) && n.next().is_none()
         })
     };
-    matches!(stem, "con" | "prn" | "aux" | "nul") || port("com") || port("lpt")
+    matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+        || port("com")
+        || port("lpt")
 }
 /// Characters that Windows allows in names and that show as themselves. `~` is left out
 /// because short names such as `GIT~1` reach protected folders.
@@ -161,26 +163,36 @@ pub fn safe_path(root: &Path, name: &str) -> Result<PathBuf> {
     }
     Ok(current)
 }
+/// The spelling of `name` on disk. Windows opens a file under any letter case, while Git and
+/// the record of changes know one.
+fn spelled(root: &Path, name: &str) -> String {
+    let mut current = root.to_path_buf();
+    let parts = name.split('/').map(|s| {
+        current.push(s);
+        let real = current.canonicalize().ok();
+        real.and_then(|p| Some(p.file_name()?.to_str()?.to_owned()))
+            .unwrap_or_else(|| s.into())
+    });
+    parts.collect::<Vec<_>>().join("/")
+}
 pub type Changes = BTreeMap<String, String>;
 pub fn apply(root: &Path, edits: &[Edit], seen: &mut Changes) -> Result<()> {
     ensure!(edits.len() <= 40, "Too many edits");
     let mut staged = BTreeMap::<String, String>::new();
     for e in edits {
         let file = safe_path(root, &e.path)?;
+        let path = spelled(root, &e.path);
         ensure!(
             !e.replace.trim().is_empty() && e.replace != e.find,
             "Empty, destructive or unchanged edit"
         );
-        let value = staged.entry(e.path.clone());
+        let value = staged.entry(path.clone());
         let content = match value {
             std::collections::btree_map::Entry::Occupied(v) => v.into_mut(),
             std::collections::btree_map::Entry::Vacant(v) => {
                 ensure!(
-                    !seen
-                        .keys()
-                        .any(|k| k.to_lowercase() == e.path.to_lowercase()),
-                    "Overlapping task ownership for {}",
-                    e.path
+                    !seen.keys().any(|k| k.to_lowercase() == path.to_lowercase()),
+                    "Overlapping task ownership for {path}"
                 );
                 let existing = if file.exists() {
                     ensure!(file.metadata()?.len() < 2_000_000, "File too large");
@@ -205,15 +217,26 @@ pub fn apply(root: &Path, edits: &[Edit], seen: &mut Changes) -> Result<()> {
             };
             ensure!(
                 content.contains(&find) && lf(content).matches(&lf(&find)).count() == 1,
-                "Expected one matching block in {}",
-                e.path
+                "Expected one matching block in {path}"
             );
             *content = content.replacen(&find, &replace, 1);
         }
     }
     let unique: BTreeSet<_> = staged.keys().map(|k| k.to_lowercase()).collect();
     ensure!(unique.len() == staged.len(), "Conflicting case");
+    // Git would refuse to stage these later, with the files already written.
+    // This command takes names and not patterns, and it refuses the option that says so.
+    let mut check = vec!["--no-literal-pathspecs", "check-ignore", "--"];
+    check.extend(staged.keys().map(String::as_str));
+    let out = git_command(root, &check).output()?;
+    // Status 1 means that no file is ignored.
+    if !staged.is_empty() && out.status.code() != Some(1) {
+        let names = text(&check[1..], out)?;
+        bail!("Git ignores {names}, so it cannot be part of the result");
+    }
     for (name, content) in staged {
+        // A folder can be new since the first check.
+        let name = spelled(root, &name);
         let file = safe_path(root, &name)?;
         fs::create_dir_all(file.parent().unwrap())?;
         let mut tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
@@ -249,8 +272,10 @@ pub fn whitespace(root: &Path) -> Result<()> {
     Ok(())
 }
 pub fn stage(root: &Path, seen: &Changes) -> Result<String> {
-    for name in seen.keys() {
-        git(root, &["add", "--", name])?;
+    // Windows accepts about 32,000 characters in one command, and a path has up to 220.
+    let names: Vec<_> = seen.keys().map(String::as_str).collect();
+    for part in names.chunks(100) {
+        git(root, &[&["add", "--"], part].concat())?;
     }
     whitespace(root)?;
     let names = git(root, &["diff", "--cached", "--name-only", "-z"])?;
@@ -356,6 +381,7 @@ mod tests {
     #[test]
     fn boundaries() {
         let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init"]).unwrap();
         let d = tmp.path();
         for p in [
             "../a",
@@ -371,6 +397,7 @@ mod tests {
             "com2",
             "src/LPT9.rs",
             "COM¹",
+            "conout$",
             // The short name of `.git`.
             "GIT~1/config",
             "a*.txt",
@@ -406,6 +433,7 @@ mod tests {
     #[test]
     fn edits_keep_line_endings() {
         let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init"]).unwrap();
         let file = tmp.path().join("a.txt");
         for (text, find, replace, result) in [
             ("a\r\nb\r\n", "a\nb", "a\nc", "a\r\nc\r\n"),
@@ -436,6 +464,7 @@ mod tests {
     #[test]
     fn existing_empty_file_can_be_filled() {
         let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init"]).unwrap();
         let file = tmp.path().join("__init__.py");
         fs::write(&file, "").unwrap();
         let edit = |replace: &str| Edit {
@@ -472,9 +501,69 @@ mod tests {
         let staged = git(d, &["diff", "--cached", "--name-only"]).unwrap();
         assert_eq!(staged, "[ab].txt");
     }
+    /// A repository with these files in its first commit.
+    fn repository(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        for (name, text) in files {
+            fs::create_dir_all(d.join(name).parent().unwrap()).unwrap();
+            fs::write(d.join(name), text).unwrap();
+        }
+        git(d, &["init"]).unwrap();
+        git(d, &["add", "."]).unwrap();
+        let user = ["-c", "user.name=test", "-c", "user.email=test@example.org"];
+        git(d, &[&user[..], &["commit", "-m", "base"]].concat()).unwrap();
+        tmp
+    }
+    fn edit(path: &str, find: &str, replace: &str) -> Edit {
+        Edit {
+            path: path.into(),
+            find: find.into(),
+            replace: replace.into(),
+        }
+    }
+    #[test]
+    fn ignored_files_are_refused_before_they_are_written() {
+        let tmp = repository(&[(".gitignore", "lib/\nkept.txt\n")]);
+        let d = tmp.path();
+        fs::write(d.join("kept.txt"), "one\n").unwrap();
+        git(d, &["add", "-f", "kept.txt"]).unwrap();
+        let mut seen = Changes::new();
+        let error = apply(d, &[edit("lib/util.py", "", "x = 1\n")], &mut seen).unwrap_err();
+        assert!(error.to_string().contains("ignores"), "{error}");
+        assert!(seen.is_empty() && !d.join("lib").exists());
+        // A tracked file stays editable.
+        apply(d, &[edit("kept.txt", "one", "two")], &mut seen).unwrap();
+        stage(d, &seen).unwrap();
+    }
+    #[test]
+    fn existing_spelling_is_kept() {
+        let tmp = repository(&[("README.md", "one\n"), ("docs/a.md", "one\n")]);
+        let d = tmp.path();
+        let mut seen = Changes::new();
+        let edits = [
+            edit("Readme.md", "one", "two"),
+            edit("README.md", "two", "three"),
+            edit("Docs/A.md", "one", "two"),
+            edit("DOCS/new/b.md", "", "b\n"),
+            edit("docs/New/c.md", "", "c\n"),
+        ];
+        apply(d, &edits, &mut seen).unwrap();
+        stage(d, &seen).unwrap();
+        assert_eq!(
+            seen.keys().collect::<Vec<_>>(),
+            ["README.md", "docs/New/b.md", "docs/New/c.md", "docs/a.md"]
+        );
+        // A follow-up replaces the entry of the same file.
+        let mut owned = Changes::new();
+        apply(d, &[edit("DOCS/a.md", "two", "three")], &mut owned).unwrap();
+        seen.extend(owned);
+        verify(d, &seen).unwrap();
+    }
     #[test]
     fn ownership_ignores_letter_case() {
         let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init"]).unwrap();
         let edit = |path: &str| Edit {
             path: path.into(),
             find: "".into(),
