@@ -340,11 +340,15 @@ fn cargo_results() -> Result<()> {
     );
     // Binaries for this tree must not come from a target folder shared with other checkouts.
     assert!(!mixed.base().join("shared").exists());
-    lab(&fake.replace("1 + 1", "1 + 2")).rejected(
+    // libtest writes the second failure on several lines.
+    let panics =
+        "#[test]\n#[should_panic(expected = \"left\")]\nfn wrong() { panic!(\"right\") }\n";
+    let counts = lab(&format!("{panics}{}", fake.replace("1 + 1", "1 + 2"))).rejected(
         "1",
         json!({"suite":"cargo"}),
-        "1 failed, 0 errors",
+        "2 failed, 0 errors",
     );
+    assert_eq!(counts["executed"], 2);
     Ok(())
 }
 #[test]
@@ -531,4 +535,10 @@ fn unchanged_tree_is_not_published() {
         .unwrap_err();
     assert_eq!(error.to_string(), "No edits to publish");
     assert!(!lab.base().join("1/push.json").exists());
+}
+#[test]
+fn python_prints_any_language() -> Result<()> {
+    let body = "    def test_print(self): print('Đã kiểm tra ✓')\n";
+    let lab = Lab::new(&[("test_sample.py", &case(body))]);
+    lab.run("1", json!({"suite":"python"}))
 }

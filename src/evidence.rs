@@ -7,7 +7,7 @@ use serde_json::{Value as V, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -382,8 +382,7 @@ fn collect(
     };
     r.exit = status.to_string();
     r.success = status.success();
-    let text = fs::read(&log)?;
-    r.log = String::from_utf8_lossy(&text[text.len().saturating_sub(4000)..]).into();
+    r.log = tail(&log, 4000)?;
     let results = if suite.kind == "cargo" {
         libtest(&bay)
     } else {
@@ -403,6 +402,15 @@ fn collect(
     Ok(r)
 }
 
+/// The end of a log. Tests can print more than fits in memory.
+fn tail(path: &Path, limit: u64) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(limit);
+    file.seek(SeekFrom::Start(start))?;
+    let mut text = vec![];
+    file.take(limit).read_to_end(&mut text)?;
+    Ok(String::from_utf8_lossy(&text).into())
+}
 /// Build the host-controlled command. `None` means the toolchain is missing.
 fn prepare(
     root: &Path,
@@ -416,7 +424,9 @@ fn prepare(
         "python" => {
             let runner = bay.join("unittest_run.py");
             fs::write(&runner, include_str!("harness/unittest_run.py"))?;
-            c.arg("-B").arg(runner);
+            // Output goes to a file, where Python would use the ANSI code page and fail on
+            // any other character. The log is read as UTF-8.
+            c.env("PYTHONIOENCODING", "utf-8").arg("-B").arg(runner);
         }
         "node" => {
             let reporter = bay.join("node_reporter.mjs");
@@ -486,9 +496,22 @@ fn libtest(bay: &Path) -> Result<Report> {
         files += 1;
         let stem = path.file_stem().unwrap().to_string_lossy();
         let target = stem.rsplit_once('-').map_or(&*stem, |(name, _)| name);
+        // `ok NAME`, `failed NAME`, `ignored: reason NAME`, `failed: reason NAME`
+        let mut records: Vec<String> = vec![];
         for line in fs::read_to_string(&path)?.lines() {
-            // `ok NAME`, `failed NAME`, `ignored: reason NAME`, `failed: reason NAME`
-            let (state, name) = line.rsplit_once(' ').unwrap_or((line, ""));
+            let word = line.split([':', ' ']).next().unwrap_or_default();
+            match records.last_mut() {
+                _ if matches!(word, "ok" | "failed" | "ignored") => records.push(line.into()),
+                // A reason can span lines, as for `should_panic` with another message.
+                Some(r) if r.starts_with("failed:") || r.starts_with("ignored:") => {
+                    r.push('\n');
+                    r.push_str(line);
+                }
+                _ => bail!("Unreadable libtest log"),
+            }
+        }
+        for record in &records {
+            let (state, name) = record.rsplit_once(' ').unwrap_or((record, ""));
             let outcome = match state.split([':', ' ']).next().unwrap_or_default() {
                 "ok" if state == "ok" => Outcome::Passed,
                 "failed" => Outcome::Failed,
@@ -685,7 +708,7 @@ mod tests {
         let log = tmp.path().join("app-0123456789abcdef.libtest");
         fs::write(
             &log,
-            "ok a::b\nignored: not now c\nfailed: message d\nfailed e\n",
+            "ok a::b\nignored: not now c\nfailed: message d\nfailed e\nfailed: panic did not contain expected string\n      panic message: \"right\"\n expected substring: \"left\" f\nok g\n",
         )
         .unwrap();
         let r = libtest(tmp.path()).unwrap();
@@ -693,8 +716,32 @@ mod tests {
         assert_eq!(r.outcomes["app::c"], Outcome::Skipped);
         assert_eq!(r.outcomes["app::d"], Outcome::Failed);
         assert_eq!(r.outcomes["app::e"], Outcome::Failed);
-        fs::write(&log, "ok a b\n").unwrap();
-        assert!(libtest(tmp.path()).is_err());
+        assert_eq!(r.outcomes["app::f"], Outcome::Failed);
+        assert_eq!(r.outcomes["app::g"], Outcome::Passed);
+        assert_eq!(r.outcomes.len(), 6);
+        for unreadable in ["ok a b\n", "ok a\nmore b\n", "more b\n", "\n"] {
+            fs::write(&log, unreadable).unwrap();
+            assert!(libtest(tmp.path()).is_err(), "{unreadable:?}");
+        }
+    }
+    #[test]
+    fn log_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("output.log");
+        fs::write(&log, "short").unwrap();
+        assert_eq!(tail(&log, 4000).unwrap(), "short");
+        // A sparse file far beyond available memory.
+        let mut file = fs::OpenOptions::new().write(true).open(&log).unwrap();
+        #[cfg(windows)]
+        {
+            let mut set = command("fsutil");
+            set.args(["sparse", "setflag"]).arg(&log);
+            assert!(set.status().unwrap().success());
+        }
+        file.seek(SeekFrom::Start(1 << 40)).unwrap();
+        file.write_all(b"the end").unwrap();
+        let text = tail(&log, 4000).unwrap();
+        assert!(text.len() == 4000 && text.ends_with("the end"));
     }
     /// Point KIVUNO_MEGAZERG at a clean clone of dakiemdarktharr/MEGAZERG.
     #[test]
