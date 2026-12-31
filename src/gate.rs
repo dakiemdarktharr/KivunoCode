@@ -415,6 +415,9 @@ fn node_results() -> Result<()> {
         json!({"suite":"node","suite_path":"checks/unit","required":["checks/unit/math.js > later"]}),
         "Required test checks/unit/math.js > later: \"skipped\"",
     );
+    let folder = "app/(shop)/[id]/{a}";
+    let lab = Lab::new(&[(&*format!("{folder}/math.js"), &*pass)]);
+    lab.run("1", json!({"suite":"node","suite_path":folder}))?;
     let lab = Lab::new(&[(
         "test/bad.test.js",
         &format!("{head}test('bad', () => {{ throw new Error('x'); }});\n"),

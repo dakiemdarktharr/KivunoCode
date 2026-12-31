@@ -21,6 +21,8 @@ fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut c = command("git");
     c.current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Names such as `[id].ts` are names, not patterns.
+        .arg("--literal-pathspecs")
         .args(["-c", "core.hooksPath=NUL", "-c", "commit.gpgSign=false"])
         // Run folders are deep enough to push repository paths past 260 characters.
         .args(["-c", "core.longpaths=true", "-c", "core.quotepath=false"])
@@ -119,6 +121,13 @@ fn device(lower: &str) -> bool {
     };
     matches!(stem, "con" | "prn" | "aux" | "nul") || port("com") || port("lpt")
 }
+/// Characters that Windows allows in names and that show as themselves. `~` is left out
+/// because short names such as `GIT~1` reach protected folders.
+fn plain(c: char) -> bool {
+    let hidden = matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    let space = c.is_whitespace() && c != ' ';
+    !(c.is_control() || hidden || space || r#"<>:"|?*\~"#.contains(c))
+}
 pub fn safe_path(root: &Path, name: &str) -> Result<PathBuf> {
     let mut current = root.to_path_buf();
     ensure!(!name.is_empty() && name.len() <= 220, "Invalid path length");
@@ -128,7 +137,7 @@ pub fn safe_path(root: &Path, name: &str) -> Result<PathBuf> {
             !s.is_empty()
                 && !s.starts_with('.')
                 && !s.ends_with(['.', ' '])
-                && s.chars().all(|c| c.is_alphanumeric() || " _-.".contains(c))
+                && s.chars().all(plain)
                 && !device(&lower)
                 && !matches!(
                     lower.as_str(),
@@ -179,10 +188,6 @@ pub fn apply(root: &Path, edits: &[Edit], seen: &mut Changes) -> Result<()> {
                 } else {
                     String::new()
                 };
-                ensure!(
-                    !e.find.is_empty() || !root.join(&e.path).exists(),
-                    "Cannot overwrite existing file"
-                );
                 v.insert(existing)
             }
         };
@@ -366,6 +371,11 @@ mod tests {
             "com2",
             "src/LPT9.rs",
             "COM¹",
+            // The short name of `.git`.
+            "GIT~1/config",
+            "a*.txt",
+            "a\"b",
+            "a\u{202e}txt.exe",
         ] {
             assert!(safe_path(d, p).is_err(), "{p}");
         }
@@ -377,7 +387,16 @@ mod tests {
         };
         apply(d, std::slice::from_ref(&edit), &mut seen).unwrap();
         assert!(apply(d, &[edit], &mut seen).is_err());
-        for p in ["compile.rs", "com10", "console/lpt.txt"] {
+        for p in [
+            "compile.rs",
+            "com10",
+            "console/lpt.txt",
+            "app/(shop)/[...slug]/+page@2.tsx",
+            "routes/$id.{a,b}.tsx",
+            "Tom & Jerry's #1, 100%.md",
+            // An accent as its own character, as some tools write it.
+            "a\u{301}.txt",
+        ] {
             assert!(safe_path(d, p).is_ok(), "{p}");
         }
         verify(d, &seen).unwrap();
@@ -413,6 +432,45 @@ mod tests {
             replace: "c".into(),
         };
         assert!(apply(tmp.path(), &[edit], &mut Changes::new()).is_err());
+    }
+    #[test]
+    fn existing_empty_file_can_be_filled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("__init__.py");
+        fs::write(&file, "").unwrap();
+        let edit = |replace: &str| Edit {
+            path: "__init__.py".into(),
+            find: "".into(),
+            replace: replace.into(),
+        };
+        apply(tmp.path(), &[edit("x = 1\n")], &mut Changes::new()).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "x = 1\n");
+        let error = apply(tmp.path(), &[edit("y = 1\n")], &mut Changes::new()).unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+    }
+    #[test]
+    fn file_names_are_not_patterns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        for (name, text) in [("[ab].txt", "one\n"), ("a.txt", "one\n")] {
+            fs::write(d.join(name), text).unwrap();
+        }
+        git(d, &["init"]).unwrap();
+        git(d, &["add", "."]).unwrap();
+        let user = ["-c", "user.name=test", "-c", "user.email=test@example.org"];
+        git(d, &[&user[..], &["commit", "-m", "base"]].concat()).unwrap();
+        let mut seen = Changes::new();
+        let edit = Edit {
+            path: "[ab].txt".into(),
+            find: "one".into(),
+            replace: "two".into(),
+        };
+        apply(d, &[edit], &mut seen).unwrap();
+        // Not a worker output, so it must not be staged.
+        fs::write(d.join("a.txt"), "manual\n").unwrap();
+        stage(d, &seen).unwrap();
+        let staged = git(d, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged, "[ab].txt");
     }
     #[test]
     fn ownership_ignores_letter_case() {

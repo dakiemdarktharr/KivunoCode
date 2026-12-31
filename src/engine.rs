@@ -479,7 +479,7 @@ Route follow-ups by preserving the responsible task ID and account. Respond only
                 .unwrap_or(&team[(done.len() + idx + 1) % team.len()]);
             let inputs: Vec<_> = t.needs.iter().map(|n| (&done[n], n)).collect();
             let mode = if coding {
-                "For code, propose exact replacements. Use empty find only for a NEW file. Use slash-separated relative paths. No hidden directories, deletion or overlapping files."
+                "For code, propose exact replacements. Use empty find only for a new or empty file. Use slash-separated relative paths. No hidden directories, deletion or overlapping files."
             } else {
                 "Research only. Include conflicting evidence and gaps. Return no edits. Add \"evidence\":[{\"criterion\":\"acceptance point\",\"source\":\"path or URL to open\",\"observed\":\"what it shows\"}] with at least one entry for this acceptance."
             };

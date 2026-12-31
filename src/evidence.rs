@@ -458,7 +458,15 @@ fn prepare(
                 .arg(format!("--test-reporter={url}"))
                 .arg(target);
             if suite.path != "." {
-                c.arg(format!("{}/**/*.{{js,cjs,mjs}}", suite.path));
+                // A folder such as `[id]` is a name, not a pattern.
+                let mut folder = String::new();
+                for ch in suite.path.chars() {
+                    match ch {
+                        '[' | ']' | '{' | '}' | '(' | ')' => folder.extend(['[', ch, ']']),
+                        _ => folder.push(ch),
+                    }
+                }
+                c.arg(format!("{folder}/**/*.{{js,cjs,mjs}}"));
             }
         }
         "cargo" => {
