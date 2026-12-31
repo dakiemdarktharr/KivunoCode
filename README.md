@@ -17,7 +17,7 @@ Running `kivuno` without a path opens the current folder in full screen. Use `--
 
 1. Open **a.i providers** and choose **Add subscription**. Pick the provider, a local name and an optional model ID. Finish the official sign-in flow in your browser. Each profile has its own home and account tab.
 2. Choose **Code** or **Research**. Select the orchestrator or leave it on **Auto**. Describe the outcome and how to verify it. Try “Find where the CLI parses arguments. Add a regression test for an empty argument. Keep the public flags unchanged.”
-3. Press **Ctrl Enter** to choose participants and a trusted check. Review the project and billing settings before starting. The coordinator can then plan, run independent tasks concurrently, request repairs and inspect the integrated result.
+3. Press **Ctrl Enter** to choose participants and a trusted check. For a test suite, name its folder and any test IDs that must pass. Review the project and billing settings before starting. The coordinator can then plan, run independent tasks concurrently, request repairs and inspect the integrated result.
 4. Use **Records & checks** to filter commands, outputs, usage and checker evidence. Click a session to bring it into view. The double chevron changes its display priority. A message sent while agents work queues one follow-up for the next successful checkpoint.
 5. Select the latest saved run to continue using the same orchestrator. Earlier records remain readable. Start a new window for a separate goal or another project.
 
@@ -34,7 +34,27 @@ Running `kivuno` without a path opens the current folder in full screen. Use `--
 
 Code creates a worktree on `kivuno/<run-id>`. The original checkout stays on its current branch. The host accepts scoped text replacements and new files. It rejects file deletion requests, empty replacements, hidden paths, ambiguous matches and overlapping task ownership. Changes stay staged in the worktree unless you enable push. Find the path in the orchestrator log or open the worktree from Records.
 
-The default check is `git diff --cached --check`. Enable **Push** for a run to commit and push the verified tree to its own branch on the displayed GitHub origin. This requires one of the executable test presets. Existing Actions workflows must listen for pushes to `kivuno/**` to deploy. Kivuno does not create deployment credentials, merge into main or edit CI workflows. With an authenticated GitHub CLI it checks matching push runs for about 45 seconds. A successful push alone says nothing about deployment health.
+The default check is `git diff --cached --check`. It finds whitespace errors and conflict markers. A run that uses it is reported as **Format checked · no behavioral verification**. Enable **Push** for a run to commit and push the tested tree to its own branch on the displayed GitHub origin. This requires a qualified result from one of the executable test presets. Existing Actions workflows must listen for pushes to `kivuno/**` to deploy. Kivuno does not create deployment credentials, merge into main or edit CI workflows. With an authenticated GitHub CLI it checks matching push runs for about 45 seconds. A successful push alone says nothing about deployment health.
+
+### What counts as tested
+
+You declare the suite, its folder, required test IDs and the fewest passing tests before any agent starts. The host then records the outcome of each test through its own `unittest` runner, a `node --test` reporter or a libtest log. It does not read results from console output. `check.json` in the run folder holds the receipt with the exact Git tree, command, counts and outcome of every test.
+
+A run is stopped, and nothing is pushed, when any of these apply.
+
+- No test was discovered, every test was skipped or no test passed.
+- A test failed or raised an error, or the command reported failure.
+- A required test is missing, skipped or an expected failure.
+- The interpreter is unavailable or left no structured result.
+- The staged tree or a tracked file changed, or an untracked file was present before the tests.
+
+| Suite | Folder | Test ID |
+| --- | --- | --- |
+| Python | Passed to `unittest discover -s`. The project root does not reach nested folders without packages. | `test_module.TestClass.test_name` |
+| Node | Runs every `.js`, `.cjs` and `.mjs` file below it. A file without a `test()` call does not count as a pass. | `tests/math.js > group > name` |
+| Cargo | Holds `Cargo.toml`. Doctests must pass but are not counted. A custom harness gives no structured result. | `crate_or_test_target::module::name` |
+
+A Research run has no unit test requirement. Each task must cite a criterion, a source and an observation, which a checker session then reviews. The receipt is labelled as acceptance evidence and cannot authorize a push. Test code runs with your permissions, so this protects against empty or misreported suites and not against hostile code that rewrites its own runner.
 
 **Use trusted projects only.** Tests run as the local user. Repository code, test dependencies and external Actions can have side effects, including deletion and charges. A Git worktree is not an operating system sandbox. Disable paid overages and verify free capacity before approving a run. The app excludes inherited provider API keys from managed CLI environments and has no purchase or billing integration. It cannot enforce external spending limits.
 
@@ -56,6 +76,6 @@ cargo build --release --locked
 cargo run --locked -- --smoke
 ```
 
-The smoke test opens a hidden WebView, sends a fixed command to a real PowerShell PTY and checks the returned marker. Run `cargo test --locked signed_out_clis -- --ignored` with both CLIs installed to check empty profiles without signing in. The multi-agent tests use deterministic fixture replies and real temporary Git worktrees.
+The smoke test opens a hidden WebView, sends a fixed command to a real PowerShell PTY and checks the returned marker. Run `cargo test --locked signed_out_clis -- --ignored` with both CLIs installed to check empty profiles without signing in. The multi-agent tests use deterministic fixture replies and real temporary Git worktrees. The evidence tests also need `python` and `node` on PATH. They push only to a temporary local repository. To check a real nested suite, set `KIVUNO_MEGAZERG` to a clean [MEGAZERG](https://github.com/dakiemdarktharr/MEGAZERG) clone and run `cargo test --locked megazerg_checkout -- --ignored --nocapture`.
 
 See the [design and research notes](docs/design.md) for account handling, the MEGAZERG workflow and its limits.

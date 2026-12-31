@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod actions;
 mod engine;
+mod evidence;
 mod project;
 mod provider;
 
@@ -415,3 +416,5 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+mod gate;

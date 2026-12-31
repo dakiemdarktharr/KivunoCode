@@ -1,0 +1,712 @@
+//! Host evidence. A test run counts only when Kivuno's own runner or reporter recorded
+//! the outcome of each test. Exit codes and console text cannot establish that tests ran.
+use crate::{command, now, project::*};
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as V, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// The check that the user declares before any agent starts.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Suite {
+    kind: String,
+    path: String,
+    required: BTreeSet<String>,
+    minimum: usize,
+}
+impl Suite {
+    pub fn new(
+        root: &Path,
+        kind: &str,
+        path: &str,
+        required: &[String],
+        minimum: usize,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(kind, "diff" | "cargo" | "python" | "node"),
+            "Select a test suite"
+        );
+        let path = path.trim().replace('\\', "/");
+        let path = path.trim_start_matches("./").trim_end_matches('/');
+        let path = if path.is_empty() { "." } else { path };
+        if path != "." {
+            ensure!(!path.starts_with('-'), "Invalid test folder");
+            safe_path(root, path)?;
+        }
+        let required: BTreeSet<_> = required
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        ensure!(required.len() <= 500, "Too many required tests");
+        Ok(Self {
+            kind: kind.into(),
+            path: path.into(),
+            required,
+            minimum: minimum.max(1),
+        })
+    }
+    pub fn functional(&self) -> bool {
+        self.kind != "diff"
+    }
+    pub fn command(&self) -> String {
+        match (self.kind.as_str(), self.path.as_str()) {
+            ("diff", _) => "git diff --cached --check".into(),
+            ("python", p) => format!("python -B -m unittest discover -s {p} -v"),
+            ("node", ".") => "node --test".into(),
+            ("node", p) => format!("node --test \"{p}/**/*.{{js,cjs,mjs}}\""),
+            (_, ".") => "cargo test --locked --offline".into(),
+            (_, p) => format!("cargo test --locked --offline --manifest-path {p}/Cargo.toml"),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Passed,
+    ExpectedFailure,
+    Skipped,
+    Failed,
+    Error,
+}
+/// What a runner recorded, before any judgment.
+#[derive(Deserialize, Default)]
+struct Report {
+    runner: String,
+    discovered: Vec<String>,
+    outcomes: BTreeMap<String, Outcome>,
+}
+impl Report {
+    fn note(&mut self, id: String, outcome: Outcome) {
+        let old = self.outcomes.entry(id).or_insert(outcome);
+        *old = outcome.max(*old);
+    }
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Counts {
+    pub discovered: usize,
+    /// Tests whose body produced a result. Skipped and unreached tests are excluded.
+    pub executed: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub errors: usize,
+    pub skipped: usize,
+    pub expected_failures: usize,
+    pub not_run: usize,
+}
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    #[default]
+    None,
+    Format,
+    Functional,
+    Acceptance,
+}
+/// Evidence for one exact tree. Fields stay private so that other modules cannot
+/// build a passing receipt without running `check`.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Receipt {
+    class: Class,
+    tree: String,
+    command: String,
+    runner: String,
+    exit: String,
+    success: bool,
+    suite: Suite,
+    counts: Option<Counts>,
+    outcomes: BTreeMap<String, Outcome>,
+    acceptance: BTreeMap<String, V>,
+    /// Problems the host saw outside the test results.
+    problems: Vec<String>,
+    log: String,
+}
+impl Receipt {
+    fn load(&mut self, report: Report) {
+        let mut known: BTreeSet<_> = report.discovered.into_iter().collect();
+        known.extend(report.outcomes.keys().cloned());
+        let count = |o| report.outcomes.values().filter(|v| **v == o).count();
+        let skipped = count(Outcome::Skipped);
+        self.counts = Some(Counts {
+            discovered: known.len(),
+            executed: report.outcomes.len() - skipped,
+            passed: count(Outcome::Passed),
+            failed: count(Outcome::Failed),
+            errors: count(Outcome::Error),
+            skipped,
+            expected_failures: count(Outcome::ExpectedFailure),
+            not_run: known.len() - report.outcomes.len(),
+        });
+        self.runner = report.runner;
+        self.outcomes = report.outcomes;
+    }
+    /// Every reason this receipt does not establish tested behavior.
+    pub fn defects(&self) -> Vec<String> {
+        if self.class != Class::Functional {
+            return vec!["No behavioral verification".into()];
+        }
+        let mut d = self.problems.clone();
+        let Some(c) = &self.counts else {
+            if d.is_empty() {
+                d.push("No structured test results".into());
+            }
+            return d;
+        };
+        if c.discovered == 0 {
+            d.push(format!("No tests discovered in {}", self.suite.path));
+        } else if c.executed == 0 {
+            d.push(format!("None of the {} tests ran", c.discovered));
+        } else if c.passed == 0 {
+            d.push("No effective passes".into());
+        }
+        if c.failed + c.errors > 0 {
+            d.push(format!("{} failed, {} errors", c.failed, c.errors));
+        }
+        if c.passed > 0 && c.passed < self.suite.minimum {
+            d.push(format!(
+                "{} effective passes, {} required",
+                c.passed, self.suite.minimum
+            ));
+        }
+        for id in &self.suite.required {
+            match self.outcomes.get(id) {
+                Some(Outcome::Passed) => {}
+                Some(o) => d.push(format!("Required test {id}: {}", json!(o))),
+                None => d.push(format!("Required test {id}: not run")),
+            }
+        }
+        if !self.success {
+            d.push(format!("Test command reported {}", self.exit));
+        }
+        d
+    }
+    /// The functional gate. `tree` is the tree about to be accepted or published.
+    pub fn qualify(&self, tree: &str) -> Result<()> {
+        let defects = self.defects();
+        ensure!(
+            defects.is_empty(),
+            "Functional verification missing. {}",
+            defects.join(". ")
+        );
+        ensure!(
+            !tree.is_empty() && self.tree == tree,
+            "Stale test receipt. Tests ran on tree {}, current tree is {tree}",
+            self.tree
+        );
+        Ok(())
+    }
+    pub fn headline(&self) -> String {
+        match self.class {
+            Class::None => return "No checks ran".into(),
+            Class::Format => {
+                return format!(
+                    "Format checked · {} · no behavioral verification",
+                    self.command
+                );
+            }
+            Class::Acceptance => {
+                return format!(
+                    "Acceptance evidence recorded for {} tasks · no automated tests",
+                    self.acceptance.len()
+                );
+            }
+            Class::Functional => {}
+        }
+        let defects = self.defects();
+        let counts = self.counts.as_ref().map_or(String::new(), |c| {
+            format!(
+                "\n{} discovered · {} executed · {} passed · {} failed · {} errors · {} skipped · {} expected failures · {} not run",
+                c.discovered, c.executed, c.passed, c.failed, c.errors, c.skipped, c.expected_failures, c.not_run
+            )
+        });
+        format!(
+            "{} · {}{counts}{}",
+            if defects.is_empty() {
+                "Functional tests passed"
+            } else {
+                "NOT VERIFIED"
+            },
+            self.command,
+            if defects.is_empty() {
+                String::new()
+            } else {
+                format!("\n{}", defects.join("\n"))
+            }
+        )
+    }
+    /// Everything except the per-test map and the log, for events and reviewers.
+    pub fn summary(&self) -> V {
+        let mut v = self.full();
+        for key in ["outcomes", "log"] {
+            v.as_object_mut().unwrap().remove(key);
+        }
+        v
+    }
+    pub fn full(&self) -> V {
+        let mut v = json!(self);
+        let defects = self.defects();
+        v["qualified"] = json!(defects.is_empty());
+        v["defects"] = json!(defects);
+        v
+    }
+    pub fn log(&self) -> &str {
+        &self.log
+    }
+    /// Non-code work is accepted against its own criteria, not against unit tests.
+    pub fn accepted(tasks: BTreeMap<String, V>) -> Self {
+        Self {
+            class: Class::Acceptance,
+            acceptance: tasks,
+            ..Default::default()
+        }
+    }
+}
+/// One checkable statement that supports a non-code result.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Acceptance {
+    /// The acceptance criterion that this item supports.
+    criterion: String,
+    /// A file path, URL or record that a reader can open.
+    source: String,
+    /// What that source shows.
+    observed: String,
+}
+pub fn substantiated(items: &[Acceptance]) -> bool {
+    !items.is_empty()
+        && items.iter().all(|e| {
+            [&e.criterion, &e.source, &e.observed]
+                .iter()
+                .all(|s| !s.trim().is_empty())
+        })
+}
+
+pub fn check(
+    root: &Path,
+    suite: &Suite,
+    tree: &str,
+    stop: &AtomicBool,
+    dir: &Path,
+) -> Result<Receipt> {
+    collect(root, suite, &suite.kind, tree, stop, dir)
+}
+/// `program` differs from the suite kind only when tests simulate a missing interpreter.
+fn collect(
+    root: &Path,
+    suite: &Suite,
+    program: &str,
+    tree: &str,
+    stop: &AtomicBool,
+    dir: &Path,
+) -> Result<Receipt> {
+    let mut r = Receipt {
+        class: Class::Functional,
+        tree: tree.into(),
+        command: suite.command(),
+        suite: suite.clone(),
+        ..Default::default()
+    };
+    if !suite.functional() {
+        git(root, &["diff", "--cached", "--check"])?;
+        r.class = Class::Format;
+        r.success = true;
+        return Ok(r);
+    }
+    if let Err(e) = settled(root, tree, true) {
+        r.problems.push(e.to_string());
+        return Ok(r);
+    }
+    let start = if suite.path == "." {
+        root.to_owned()
+    } else {
+        safe_path(root, &suite.path)?
+    };
+    if !start.is_dir() {
+        r.problems
+            .push(format!("Test folder {} does not exist", suite.path));
+        return Ok(r);
+    }
+    // Outside the worktree, new for every run.
+    let bay = dir.join(format!("check-{}", now()));
+    fs::create_dir(&bay)?;
+    let report = bay.join("report.json");
+    let Some(mut cmd) = prepare(root, suite, program, &bay, &report)? else {
+        r.problems.push(format!(
+            "{program} is unavailable. No tests ran. Install it or add it to PATH"
+        ));
+        return Ok(r);
+    };
+    let log = bay.join("output.log");
+    let out = fs::File::create(&log)?;
+    let child = cmd
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            r.problems.push(format!(
+                "{program} is unavailable ({e}). No tests ran. Install it or add it to PATH"
+            ));
+            return Ok(r);
+        }
+    };
+    if let Some(mut input) = child.stdin.take()
+        && suite.kind == "python"
+    {
+        // A runner that already exited leaves no report, which is handled below.
+        let _ = write!(input, "{}", json!({"path":suite.path,"report":report}));
+    }
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if stop.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(600) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Test stopped. Inspect subprocesses before retrying.")
+        }
+        thread::sleep(Duration::from_millis(150));
+    };
+    r.exit = status.to_string();
+    r.success = status.success();
+    let text = fs::read(&log)?;
+    r.log = String::from_utf8_lossy(&text[text.len().saturating_sub(4000)..]).into();
+    let results = if suite.kind == "cargo" {
+        libtest(&bay)
+    } else {
+        fs::read(&report)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Ok(serde_json::from_slice(&b)?))
+    };
+    match results {
+        Ok(v) => r.load(v),
+        Err(_) => r.problems.push(format!(
+            "{program} left no structured test results ({status})"
+        )),
+    }
+    if let Err(e) = settled(root, tree, false) {
+        r.problems.push(e.to_string());
+    }
+    Ok(r)
+}
+
+/// Build the host-controlled command. `None` means the toolchain is missing.
+fn prepare(
+    root: &Path,
+    suite: &Suite,
+    program: &str,
+    bay: &Path,
+    report: &Path,
+) -> Result<Option<Command>> {
+    let mut c = command(program);
+    match suite.kind.as_str() {
+        "python" => {
+            let runner = bay.join("unittest_run.py");
+            fs::write(&runner, include_str!("harness/unittest_run.py"))?;
+            c.arg("-B").arg(runner);
+        }
+        "node" => {
+            let reporter = bay.join("node_reporter.mjs");
+            fs::write(&reporter, include_str!("harness/node_reporter.mjs"))?;
+            let url = url::Url::from_file_path(&reporter)
+                .map_err(|_| anyhow::anyhow!("Invalid run folder"))?;
+            let mut target = std::ffi::OsString::from("--test-reporter-destination=");
+            target.push(report);
+            c.arg("--test")
+                .arg(format!("--test-reporter={url}"))
+                .arg(target);
+            if suite.path != "." {
+                c.arg(format!("{}/**/*.{{js,cjs,mjs}}", suite.path));
+            }
+        }
+        "cargo" => {
+            let Ok(info) = command("rustc").current_dir(root).arg("-vV").output() else {
+                return Ok(None);
+            };
+            let info = String::from_utf8_lossy(&info.stdout).into_owned();
+            let Some(host) = info.lines().find_map(|l| l.strip_prefix("host: ")) else {
+                return Ok(None);
+            };
+            // Cargo starts each test binary through this wrapper, which asks libtest to
+            // write outcomes to a new file beside it.
+            let wrapper = bay.join("libtest.cmd");
+            fs::write(
+                &wrapper,
+                include_str!("harness/libtest.cmd").replace('\n', "\r\n"),
+            )?;
+            // JSON string escapes are valid in a TOML basic string.
+            c.arg("--config")
+                .arg(format!("target.{host}.runner=[{}]", json!(wrapper)))
+                .args(["test", "--locked", "--offline"])
+                // A target folder shared between checkouts can hold a fresh-looking binary
+                // that was built from another tree.
+                .arg("--target-dir")
+                .arg(root.parent().unwrap_or(root).join("cargo-target"));
+            if suite.path != "." {
+                c.arg("--manifest-path")
+                    .arg(format!("{}/Cargo.toml", suite.path));
+            }
+        }
+        _ => bail!("Select a test suite"),
+    }
+    Ok(Some(c))
+}
+
+/// Read libtest log files. IDs are `target::module::test`. Doctests are not included.
+fn libtest(bay: &Path) -> Result<Report> {
+    let mut r = Report {
+        runner: "libtest".into(),
+        ..Default::default()
+    };
+    let mut files = 0;
+    for entry in fs::read_dir(bay)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "libtest") {
+            continue;
+        }
+        files += 1;
+        let stem = path.file_stem().unwrap().to_string_lossy();
+        let target = stem.rsplit_once('-').map_or(&*stem, |(name, _)| name);
+        for line in fs::read_to_string(&path)?.lines() {
+            // `ok NAME`, `failed NAME`, `ignored: reason NAME`, `failed: reason NAME`
+            let (state, name) = line.rsplit_once(' ').unwrap_or((line, ""));
+            let outcome = match state.split([':', ' ']).next().unwrap_or_default() {
+                "ok" if state == "ok" => Outcome::Passed,
+                "failed" => Outcome::Failed,
+                "ignored" => Outcome::Skipped,
+                _ => bail!("Unreadable libtest log"),
+            };
+            ensure!(!name.is_empty(), "Unreadable libtest log");
+            r.note(format!("{target}::{name}"), outcome);
+        }
+    }
+    ensure!(files > 0, "No libtest logs");
+    Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Bench {
+        tmp: tempfile::TempDir,
+    }
+    impl Bench {
+        /// A `kivuno/test` branch whose GitHub origin is a local bare repository.
+        fn new() -> Self {
+            let b = Self {
+                tmp: tempfile::tempdir().unwrap(),
+            };
+            fs::create_dir_all(b.root().join("checks")).unwrap();
+            fs::write(
+                b.root().join("checks/test_one.py"),
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+            )
+            .unwrap();
+            let remote = b.tmp.path().join("remote.git");
+            git(b.tmp.path(), &["init", "--bare", remote.to_str().unwrap()]).unwrap();
+            let transport = format!(
+                "git receive-pack '{}' #",
+                remote.to_string_lossy().replace('\\', "/")
+            );
+            for args in [
+                &["init"][..],
+                &["config", "user.name", "test"],
+                &["config", "user.email", "test@example.org"],
+                &["config", "ssh.variant", "simple"],
+                &["config", "core.sshCommand", &transport],
+                &["remote", "add", "origin", "git@github.com:org/repo.git"],
+                &["checkout", "-b", "kivuno/test"],
+                &["commit", "--allow-empty", "-m", "base"],
+                &["add", "."],
+            ] {
+                git(&b.root(), args).unwrap();
+            }
+            b
+        }
+        fn root(&self) -> std::path::PathBuf {
+            self.tmp.path().join("root")
+        }
+        fn tree(&self) -> String {
+            git(&self.root(), &["write-tree"]).unwrap()
+        }
+        fn check(&self, kind: &str, program: &str) -> Receipt {
+            let suite = Suite::new(&self.root(), kind, "checks", &[], 1).unwrap();
+            collect(
+                &self.root(),
+                &suite,
+                program,
+                &self.tree(),
+                &AtomicBool::new(false),
+                self.tmp.path(),
+            )
+            .unwrap()
+        }
+        fn publish(&self, receipt: &Receipt) -> Result<String> {
+            publish(
+                &self.root(),
+                "kivuno/test",
+                "org/repo",
+                receipt,
+                self.tmp.path(),
+            )
+        }
+        fn pushed(&self) -> Option<String> {
+            git(
+                &self.tmp.path().join("remote.git"),
+                &["rev-parse", "refs/heads/kivuno/test"],
+            )
+            .ok()
+        }
+    }
+
+    #[test]
+    fn stale_receipt_cannot_push() {
+        let b = Bench::new();
+        let receipt = b.check("python", "python");
+        let tested = b.tree();
+        receipt.qualify(&tested).unwrap();
+        // An unstaged edit, then a new staged tree.
+        fs::write(b.root().join("more.txt"), "a\n").unwrap();
+        git(&b.root(), &["add", "."]).unwrap();
+        let error = b.publish(&receipt).unwrap_err().to_string();
+        assert!(error.contains("Stale test receipt"), "{error}");
+        assert!(receipt.qualify("").is_err());
+        git(&b.root(), &["rm", "-qf", "more.txt"]).unwrap();
+        assert_eq!(b.tree(), tested);
+        fs::write(b.root().join("checks/test_one.py"), "changed\n").unwrap();
+        assert!(b.publish(&receipt).is_err());
+        assert!(!b.tmp.path().join("push.json").exists());
+        assert_eq!(b.pushed(), None);
+    }
+    #[test]
+    fn qualified_receipt_pushes_the_tested_tree() {
+        let b = Bench::new();
+        let receipt = b.check("python", "python");
+        let sha = b.publish(&receipt).unwrap();
+        assert_eq!(b.pushed().as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            git(&b.root(), &["rev-parse", &format!("{sha}^{{tree}}")]).unwrap(),
+            receipt.tree
+        );
+    }
+    #[test]
+    fn other_receipts_cannot_push() {
+        let b = Bench::new();
+        let format = b.check("diff", "diff");
+        assert!(format.success);
+        for r in [
+            format,
+            Receipt::default(),
+            Receipt::accepted(BTreeMap::from([("a".into(), V::Null)])),
+        ] {
+            assert!(r.qualify(&b.tree()).is_err());
+            let error = b.publish(&r).unwrap_err().to_string();
+            assert!(error.contains("No behavioral verification"), "{error}");
+        }
+        assert_eq!(b.pushed(), None);
+    }
+    #[test]
+    fn unavailable_interpreter() {
+        let b = Bench::new();
+        for kind in ["python", "node", "cargo"] {
+            let r = b.check(kind, "kivuno-missing-interpreter");
+            assert_eq!(r.counts, None, "{kind}");
+            assert_eq!(r.defects().len(), 1, "{:?}", r.defects());
+            assert!(r.headline().starts_with("NOT VERIFIED"));
+            assert!(r.defects()[0].contains("is unavailable"));
+            assert!(b.publish(&r).is_err());
+        }
+    }
+    #[test]
+    fn untracked_files_disqualify() {
+        let b = Bench::new();
+        fs::write(b.root().join("checks/helper.py"), "x = 1\n").unwrap();
+        let r = b.check("python", "python");
+        assert!(
+            r.defects()[0].contains("checks/helper.py"),
+            "{:?}",
+            r.defects()
+        );
+        assert!(r.counts.is_none());
+    }
+    #[test]
+    fn tests_that_edit_the_tree_disqualify() {
+        let b = Bench::new();
+        fs::write(
+            b.root().join("checks/test_one.py"),
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        with open(__file__, 'a') as f: f.write('# edited')\n",
+        )
+        .unwrap();
+        git(&b.root(), &["add", "."]).unwrap();
+        let r = b.check("python", "python");
+        assert_eq!(r.counts.as_ref().unwrap().passed, 1);
+        assert!(
+            r.defects()[0].contains("Working copy differs"),
+            "{:?}",
+            r.defects()
+        );
+    }
+    #[test]
+    fn suite_declaration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new = |kind: &str, path: &str| Suite::new(tmp.path(), kind, path, &[], 0);
+        for path in ["../x", "/x", "C:/x", ".git", "-s", "a/../b", "node_modules"] {
+            assert!(new("python", path).is_err(), "{path}");
+        }
+        assert!(new("", "").is_err());
+        assert!(new("make", "").is_err());
+        let s = new("python", ".\\skills\\megazerg\\tests\\").unwrap();
+        assert_eq!((s.path.as_str(), s.minimum), ("skills/megazerg/tests", 1));
+    }
+    #[test]
+    fn libtest_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(libtest(tmp.path()).is_err());
+        let log = tmp.path().join("app-0123456789abcdef.libtest");
+        fs::write(
+            &log,
+            "ok a::b\nignored: not now c\nfailed: message d\nfailed e\n",
+        )
+        .unwrap();
+        let r = libtest(tmp.path()).unwrap();
+        assert_eq!(r.outcomes["app::a::b"], Outcome::Passed);
+        assert_eq!(r.outcomes["app::c"], Outcome::Skipped);
+        assert_eq!(r.outcomes["app::d"], Outcome::Failed);
+        assert_eq!(r.outcomes["app::e"], Outcome::Failed);
+        fs::write(&log, "ok a b\n").unwrap();
+        assert!(libtest(tmp.path()).is_err());
+    }
+    /// Point KIVUNO_MEGAZERG at a clean clone of dakiemdarktharr/MEGAZERG.
+    #[test]
+    #[ignore = "Requires a local MEGAZERG checkout"]
+    fn megazerg_checkout() {
+        let root = std::path::PathBuf::from(std::env::var_os("KIVUNO_MEGAZERG").unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = git(&root, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let run = |path: &str, required: &[String]| {
+            let suite = Suite::new(&root, "python", path, required, 1).unwrap();
+            let r = check(&root, &suite, &tree, &AtomicBool::new(false), tmp.path()).unwrap();
+            println!("{}\n{}", r.runner, r.headline());
+            r
+        };
+        let required = ["test_workflow.Ledger.test_full_and_stale".to_owned()];
+        run("skills/megazerg/tests", &required)
+            .qualify(&tree)
+            .unwrap();
+        assert!(run(".", &[]).qualify(&tree).is_err());
+    }
+}

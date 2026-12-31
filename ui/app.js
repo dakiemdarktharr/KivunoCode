@@ -194,7 +194,7 @@ function sidebar() {
     ? runs
         .map(
           (r) =>
-            `<button data-do="load" data-id="${esc(r.run)}" class="${active?.run === r.run ? "on" : ""}">${pill(r.state, "")}<span class="item">${esc(r.goal)}<small>${esc(r.state)} · ${new Date(+r.run).toLocaleDateString()}</small></span></button>`,
+            `<button data-do="load" data-id="${esc(r.run)}" class="${active?.run === r.run ? "on" : ""}">${pill(r.state, "")}<span class="item">${esc(r.goal)}<small>${esc(r.state)}${proof[r.verification] ? ` · ${proof[r.verification]}` : ""} · ${new Date(+r.run).toLocaleDateString()}</small></span></button>`,
         )
         .join("")
     : "<p>Your saved runs will appear here.</p>";
@@ -205,7 +205,7 @@ function sidebar() {
     `${fmt(total.input)} in  ·  ${fmt(total.output)} out`;
   const passed = [...tasks.values()].filter((t) => t.status === "pass").length;
   $("#summary").textContent = tasks.size
-    ? `${passed}/${tasks.size} verified  ·  ${terms.size} terminals`
+    ? `${passed}/${tasks.size} reviewed  ·  ${terms.size} terminals`
     : `${terms.size} terminal${terms.size === 1 ? "" : "s"}  ·  ${profiles.filter((a) => a.online).length} connected`;
   $("#status").innerHTML = busy
     ? pill("running", "Working")
@@ -242,6 +242,12 @@ function lead() {
     $("#conversation").innerHTML =
       `<div class="welcome"><div class="emblem">${ico("workflow")}</div><h2>${profiles.some((a) => a.online) ? "What are we building?" : "Connect your first agent"}</h2><p>${profiles.some((a) => a.online) ? "Give the orchestrator a goal. Follow each assignment in its own pane and review the evidence here." : "Add a Codex or Claude Code subscription to start a workflow. You can use the terminal right away."}</p>${profiles.some((a) => a.online) ? btn("compose", "message-square", "Describe a goal", "", "outline") : btn("add", "plus", "Add subscription", "", "primary")}${btn("keys", "keyboard", "Keyboard shortcuts", "", "muted")}</div>`;
 }
+// What the host established for a finished run.
+const proof = {
+  functional: "tests passed",
+  format: "format checked only",
+  acceptance: "evidence recorded",
+};
 function entry(e, full = false) {
   const title =
     {
@@ -250,7 +256,7 @@ function entry(e, full = false) {
       complete: "Integrated result",
       blocked: "Needs attention",
       workspace: "Worktree",
-      pass: "Verified",
+      pass: "Reviewed",
       claim: "Assigned",
     }[e.tag] || e.tag;
   return `<div class="entry ${esc(e.tag)}"><div class="title"><span class="${e.tag === "blocked" ? "bad" : ["pass", "complete", "plan"].includes(e.tag) ? "good" : ""}">${full ? esc(e.id) + " / " : ""}${esc(title)}</span><time>${time(e.at)}</time></div><pre>${esc(e.text)}</pre>${e.meta?.model ? `<small>${esc(e.meta.model)}</small>` : ""}</div>`;
@@ -442,10 +448,14 @@ function prepare() {
       )
       .join(
         "",
-      )}${coding ? `<label>Trusted check<select id="suite"><option value="diff">Git diff only · local</option><option value="cargo">cargo test --locked --offline</option><option value="node">node --test</option><option value="python">python -B -m unittest discover -v</option></select></label>${info.repo ? `<label><input type="checkbox" id="push">Push verified commit to ${esc(info.repo)} on kivuno/* and trigger configured Actions. Requires a test suite.</label>` : "<small>No supported GitHub origin. Local only.</small>"}` : ""}<label><input type="checkbox" id="consent">I trust this project${coding ? ", its test code and any enabled Actions" : ""}. Paid overages are off and my selected services have no extra charges.</label>`,
+      )}${coding ? `<label>Trusted check<select id="suite"><option value="diff">Git format check only · tests nothing · local</option><option value="cargo">cargo test --locked --offline</option><option value="node">node --test</option><option value="python">python -B -m unittest discover -v</option></select></label><div id="declared" hidden><label>Test folder<input id="suitepath" maxlength="220" placeholder="Project root" autocomplete="off"></label><label>Required test IDs · one per line, optional<textarea id="required" rows="2" placeholder="test_module.TestClass.test_name"></textarea></label><label>Fewest passing tests<input id="minimum" type="number" min="1" value="1"></label></div>${info.repo ? `<label><input type="checkbox" id="push">Push the tested commit to ${esc(info.repo)} on kivuno/* and trigger configured Actions. Requires a test suite.</label>` : "<small>No supported GitHub origin. Local only.</small>"}` : ""}<label><input type="checkbox" id="consent">I trust this project${coding ? ", its test code and any enabled Actions" : ""}. Paid overages are off and my selected services have no extra charges.</label>`,
     "dispatch",
     busy ? "Queue message" : "Start workflow",
   );
+  if (coding)
+    $("#suite").onchange = () => {
+      $("#declared").hidden = $("#suite").value === "diff";
+    };
 }
 function dispatch() {
   const goal = $("#prompt").value.trim(),
@@ -472,6 +482,12 @@ function dispatch() {
     goal,
     accounts,
     suite,
+    suite_path: $("#suitepath")?.value.trim() || "",
+    required: ($("#required")?.value || "")
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    minimum: Math.max(1, Math.floor(+$("#minimum")?.value) || 1),
     confirmed: true,
     approve_push: push,
     repo: push ? info.repo : "",

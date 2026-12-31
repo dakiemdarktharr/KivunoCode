@@ -1,0 +1,367 @@
+//! Regression tests for the host evidence gate. They run whole workflows with fixture
+//! provider replies, real temporary Git worktrees and the real python, node and cargo.
+//! Requests are JSON so that this file also compiles against older revisions.
+use crate::{engine::*, project::*, provider::*, *};
+use serde_json::json;
+
+struct Lab {
+    tmp: tempfile::TempDir,
+    team: [Account; 2],
+}
+impl Lab {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let lab = Self {
+            tmp,
+            team: ["primary", "worker"].map(|id| Account {
+                kind: "fixture".into(),
+                id: id.into(),
+                online: true,
+                ..Default::default()
+            }),
+        };
+        let root = lab.root();
+        for (name, text) in files.iter().chain(&[("README.md", "fixture\n")]) {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        // No network. A push attempt reaches this command and fails.
+        for args in [
+            &["init"][..],
+            &["config", "user.name", "test"],
+            &["config", "user.email", "test@example.org"],
+            &["config", "ssh.variant", "simple"],
+            &["config", "core.sshCommand", "exit 1 #"],
+            &["remote", "add", "origin", "git@github.com:org/repo.git"],
+            &["add", "."],
+            &["commit", "-m", "base"],
+        ] {
+            git(&root, args).unwrap();
+        }
+        lab
+    }
+    // Spaces and accents occur in Windows profile paths.
+    fn base(&self) -> PathBuf {
+        self.tmp.path().join("thư mục runs")
+    }
+    fn root(&self) -> PathBuf {
+        self.base().join("src")
+    }
+    fn run(&self, id: &str, request: V) -> Result<()> {
+        let mut v = json!({"goal":"do work","mode":"code","accounts":["primary","worker"]});
+        for (key, value) in request.as_object().unwrap() {
+            v[key] = value.clone();
+        }
+        let dir = self.base().join(id);
+        fs::create_dir(&dir)?;
+        execute(
+            &self.root(),
+            &serde_json::from_value(v)?,
+            &self.team,
+            Journal::new(dir, Arc::new(|_| {})),
+            &AtomicBool::new(false),
+        )
+    }
+    fn event(&self, id: &str, tag: &str) -> V {
+        events(&self.base().join(id))
+            .into_iter()
+            .rfind(|e| e["id"] != "review" && e["tag"] == tag)
+            .unwrap_or_default()
+    }
+    fn counts(&self, id: &str) -> V {
+        self.event(id, "check")["meta"]["counts"].clone()
+    }
+    /// The run must stop on the host check, before the workflow reports completion.
+    fn rejected(&self, id: &str, request: V, reason: &str) -> V {
+        let result = self.run(id, request);
+        let error = result.expect_err("unqualified evidence was accepted");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(self.event(id, "complete"), V::Null);
+        let check = self.event(id, "check");
+        assert_eq!(check["meta"]["qualified"], false, "{check}");
+        assert!(string(&check["text"]).starts_with("NOT VERIFIED"));
+        self.counts(id)
+    }
+}
+fn case(body: &str) -> String {
+    format!("import os, sys, unittest\nclass T(unittest.TestCase):\n{body}")
+}
+const PASS: &str = "    def test_ok(self): self.assertEqual(1 + 1, 2)\n";
+const SKIP: &str = "    @unittest.skip('later')\n    def test_skip(self): self.fail()\n";
+const FOLDER: &str = "skills/megazerg/tests";
+const FILE: &str = "skills/megazerg/tests/test_sample.py";
+
+#[test]
+fn python_empty_root() {
+    // Root discovery does not reach this folder. Python 3.10 and 3.11 still exit 0.
+    let lab = Lab::new(&[(FILE, &case(PASS))]);
+    let counts = lab.rejected("1", json!({"suite":"python"}), "No tests discovered in .");
+    assert_eq!(counts["discovered"], 0);
+}
+#[test]
+fn python_explicit_folder() -> Result<()> {
+    let lab = Lab::new(&[(FILE, &case(PASS))]);
+    lab.run(
+        "1",
+        json!({"suite":"python","suite_path":FOLDER,"required":["test_sample.T.test_ok"]}),
+    )?;
+    assert_eq!(
+        lab.counts("1"),
+        json!({"discovered":1,"executed":1,"passed":1,"failed":0,"errors":0,"skipped":0,"expected_failures":0,"not_run":0})
+    );
+    let check = lab.event("1", "check");
+    let tree = git(&lab.base().join("1/work"), &["write-tree"])?;
+    assert_eq!(check["meta"]["qualified"], true);
+    assert_eq!(check["meta"]["tree"], tree);
+    assert_eq!(
+        check["meta"]["command"],
+        "python -B -m unittest discover -s skills/megazerg/tests -v"
+    );
+    assert_eq!(
+        lab.event("1", "complete")["meta"]["verification"],
+        "functional"
+    );
+    let saved: V = serde_json::from_slice(&fs::read(lab.base().join("1/check.json"))?)?;
+    assert_eq!(saved["outcomes"]["test_sample.T.test_ok"], "passed");
+    Ok(())
+}
+#[test]
+fn python_failures() {
+    let fail = "    def test_bad(self): self.fail()\n    def test_error(self): 1/0\n";
+    let lab = Lab::new(&[(FILE, &case(&format!("{PASS}{fail}")))]);
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"python","suite_path":FOLDER}),
+        "1 failed, 1 errors",
+    );
+    assert_eq!(
+        (&counts["passed"], &counts["executed"]),
+        (&json!(1), &json!(3))
+    );
+}
+#[test]
+fn python_all_skipped() {
+    let lab = Lab::new(&[(FILE, &case(SKIP))]);
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"python","suite_path":FOLDER}),
+        "None of the 1 tests ran",
+    );
+    assert_eq!(
+        (&counts["skipped"], &counts["executed"]),
+        (&json!(1), &json!(0))
+    );
+}
+#[test]
+fn python_root_skip_and_expected_failure() {
+    // Both suites exit 0 on every Python version.
+    for (id, body, reason) in [
+        ("1", SKIP, "None of the 1 tests ran"),
+        (
+            "2",
+            "    @unittest.expectedFailure\n    def test_known(self): self.fail()\n",
+            "No effective passes",
+        ),
+        (
+            "3",
+            "    def test_sub(self):\n        with self.subTest(): self.skipTest('x')\n",
+            "None of the 1 tests ran",
+        ),
+    ] {
+        let lab = Lab::new(&[("test_sample.py", &case(body))]);
+        lab.rejected(id, json!({"suite":"python"}), reason);
+    }
+}
+#[test]
+fn python_required_tests() -> Result<()> {
+    let lab = Lab::new(&[("test_sample.py", &case(&format!("{PASS}{SKIP}")))]);
+    lab.run("1", json!({"suite":"python"}))?;
+    assert_eq!(lab.counts("1")["skipped"], 1);
+    lab.rejected(
+        "2",
+        json!({"suite":"python","required":["test_sample.T.test_ok","test_sample.T.test_skip"]}),
+        "Required test test_sample.T.test_skip: \"skipped\"",
+    );
+    lab.rejected(
+        "3",
+        json!({"suite":"python","required":["test_sample.T.test_gone"]}),
+        "Required test test_sample.T.test_gone: not run",
+    );
+    lab.rejected(
+        "4",
+        json!({"suite":"python","minimum":2}),
+        "1 effective passes, 2 required",
+    );
+    Ok(())
+}
+#[test]
+fn python_printed_results_are_ignored() {
+    let fake = "print('test_ok ... ok\\nRan 99 tests in 0.1s\\n\\nOK', file=sys.stderr)";
+    let exits = case(&format!(
+        "    def test_a(self):\n        {fake}\n        sys.stderr.flush(); os._exit(0)\n"
+    ));
+    let lab = Lab::new(&[("test_sample.py", &exits)]);
+    lab.rejected(
+        "1",
+        json!({"suite":"python"}),
+        "left no structured test results",
+    );
+    let skips = case(&format!(
+        "    def test_a(self):\n        {fake}\n        self.skipTest('x')\n"
+    ));
+    let lab = Lab::new(&[("test_sample.py", &skips)]);
+    assert_eq!(
+        lab.rejected("1", json!({"suite":"python"}), "None of the 1 tests ran")["passed"],
+        0
+    );
+}
+#[test]
+fn format_only() -> Result<()> {
+    let lab = Lab::new(&[]);
+    lab.run("1", json!({"suite":"diff"}))?;
+    for tag in ["check", "complete"] {
+        let text = string(&lab.event("1", tag)["text"]);
+        assert!(text.contains("Format checked"), "{text}");
+        assert!(text.contains("no behavioral verification"), "{text}");
+    }
+    assert_eq!(lab.event("1", "check")["meta"]["qualified"], false);
+    assert_eq!(lab.event("1", "complete")["meta"]["verification"], "format");
+    assert!(
+        lab.run("2", json!({"suite":"diff","repo":"org/repo"}))
+            .is_err()
+    );
+    Ok(())
+}
+#[test]
+fn unqualified_tests_never_push() -> Result<()> {
+    let lab = Lab::new(&[("test_sample.py", &case(SKIP))]);
+    let result = lab.run("1", json!({"suite":"python","repo":"org/repo"}));
+    let head = |dir: &str| git(&lab.base().join(dir), &["rev-parse", "HEAD"]);
+    assert_eq!(
+        head("1/work")?,
+        head("src")?,
+        "unverified tree was committed"
+    );
+    assert!(
+        !lab.base().join("1/push.json").exists(),
+        "a push was attempted"
+    );
+    assert!(result.is_err());
+    Ok(())
+}
+#[test]
+fn node_results() -> Result<()> {
+    let lab = Lab::new(&[]);
+    let counts = lab.rejected("1", json!({"suite":"node"}), "No tests discovered in .");
+    assert_eq!(counts["discovered"], 0);
+    let head = "const {test, describe} = require('node:test');\n";
+    let skip = "test('later', {skip: true}, () => {});\n";
+    let fake = "console.log('ok 1 - fake\\n# tests 9\\n# pass 9\\n# fail 0');\n";
+    let lab = Lab::new(&[
+        ("test/skip.test.js", &format!("{head}{fake}{skip}")),
+        ("test/empty.test.js", fake),
+        (
+            "test/group.test.js",
+            &format!(
+                "{head}test('group', async t => {{ await t.test('inner', {{skip: true}}, () => {{}}); }});\n"
+            ),
+        ),
+        (
+            "test/todo.test.js",
+            &format!("{head}test('todo', {{todo: true}}, () => {{ throw 1; }});\n"),
+        ),
+    ]);
+    let counts = lab.rejected("1", json!({"suite":"node"}), "No effective passes");
+    assert_eq!(counts["passed"], 0);
+    let pass = format!(
+        "{head}{skip}describe('math', () => {{ test('adds', () => require('assert').equal(1 + 1, 2)); }});\n"
+    );
+    let lab = Lab::new(&[("checks/unit/math.js", &pass)]);
+    lab.run(
+        "1",
+        json!({"suite":"node","suite_path":"checks/unit","required":["checks/unit/math.js > math > adds"]}),
+    )?;
+    let counts = lab.counts("1");
+    assert_eq!(
+        (&counts["passed"], &counts["skipped"]),
+        (&json!(1), &json!(1))
+    );
+    lab.rejected(
+        "2",
+        json!({"suite":"node","suite_path":"checks/unit","required":["checks/unit/math.js > later"]}),
+        "Required test checks/unit/math.js > later: \"skipped\"",
+    );
+    let lab = Lab::new(&[(
+        "test/bad.test.js",
+        &format!("{head}test('bad', () => {{ throw new Error('x'); }});\n"),
+    )]);
+    let counts = lab.rejected("1", json!({"suite":"node"}), "1 failed, 0 errors");
+    assert_eq!(counts["discovered"], 1);
+    Ok(())
+}
+#[test]
+fn cargo_results() -> Result<()> {
+    let lab = |tests: &str| {
+        Lab::new(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                ".cargo/config.toml",
+                "[build]\ntarget-dir = \"../../shared\"\n",
+            ),
+            ("src/lib.rs", tests),
+        ])
+    };
+    let ignored = "#[test]\n#[ignore = \"later\"]\nfn later() {}\n";
+    let fake = "#[test]\nfn adds() {\n    use std::io::Write;\n    std::io::stdout().write_all(b\"\\ntest result: ok. 9 passed\\nok fake\\n\").unwrap();\n    assert_eq!(1 + 1, 2);\n}\n";
+    lab("").rejected("1", json!({"suite":"cargo"}), "No tests discovered in .");
+    let counts = lab(ignored).rejected("1", json!({"suite":"cargo"}), "None of the 1 tests ran");
+    assert_eq!(counts["skipped"], 1);
+    let mixed = lab(&format!("{ignored}{fake}"));
+    mixed.run("1", json!({"suite":"cargo","required":["sample::adds"]}))?;
+    let counts = mixed.counts("1");
+    assert_eq!(
+        (&counts["discovered"], &counts["passed"], &counts["skipped"]),
+        (&json!(2), &json!(1), &json!(1))
+    );
+    // Binaries for this tree must not come from a target folder shared with other checkouts.
+    assert!(!mixed.base().join("shared").exists());
+    lab(&fake.replace("1 + 1", "1 + 2")).rejected(
+        "1",
+        json!({"suite":"cargo"}),
+        "1 failed, 0 errors",
+    );
+    Ok(())
+}
+#[test]
+fn research_needs_acceptance_evidence() -> Result<()> {
+    let lab = Lab::new(&[]);
+    lab.run("1", json!({"mode":"research","goal":"cite sources"}))?;
+    let check = lab.event("1", "check");
+    assert_eq!(check["meta"]["class"], "acceptance");
+    assert_eq!(
+        check["meta"]["qualified"], false,
+        "not a functional receipt"
+    );
+    let task = &check["meta"]["acceptance"]["cite"];
+    assert_eq!(task["requirement"], "names a source");
+    assert_eq!(task["evidence"][0]["source"], "README.md");
+    let bare = lab.run(
+        "2",
+        json!({"mode":"research","goal":"cite sources without evidence"}),
+    );
+    assert!(
+        bare.unwrap_err()
+            .to_string()
+            .contains("No acceptance evidence")
+    );
+    assert_eq!(lab.event("2", "complete"), V::Null);
+    Ok(())
+}
