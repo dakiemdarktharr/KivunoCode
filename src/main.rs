@@ -243,8 +243,36 @@ impl Host {
 fn vetted(r: &Request) -> bool {
     r.confirmed && (r.repo.is_empty() || r.approve_push)
 }
-fn main() -> Result<()> {
+/// Print in the terminal that started this program. The release build has no console of its
+/// own, so Windows gives it no output unless it is redirected. A window that stays open must
+/// not attach, because closing the terminal would then end it.
+fn attach() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::*;
+        // SAFETY: these calls take no pointers and fail without an effect.
+        unsafe {
+            if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+}
+fn main() {
+    if let Err(e) = start() {
+        attach();
+        eprintln!("Error: {e:?}");
+        std::process::exit(1);
+    }
+}
+fn start() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--help" | "--version" | "--smoke"))
+    {
+        attach();
+    }
     if args.iter().any(|a| a == "--help") {
         println!(
             "kivuno [project-directory] [--windowed]\nF11 toggle fullscreen. Ctrl+Shift+T new terminal. Ctrl+Shift+N new workflow."
@@ -257,7 +285,7 @@ fn main() -> Result<()> {
     }
     let smoke = args.iter().any(|s| s == "--smoke");
     if let Some(path) = args.iter().find(|a| !a.starts_with("--")) {
-        env::set_current_dir(path)?;
+        env::set_current_dir(path).with_context(|| format!("Cannot open {path}"))?;
     }
     let root = env::current_dir()?;
     let data = if smoke {
