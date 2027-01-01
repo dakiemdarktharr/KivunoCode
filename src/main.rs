@@ -8,6 +8,7 @@ mod provider;
 mod shell;
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine, prelude::BASE64_STANDARD};
 use engine::{Journal, Request, SendUi};
 use provider::{Account, string};
 use serde_json::{Value as V, json};
