@@ -107,7 +107,12 @@ fn structured<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
             Some(Ok(value)) => {
                 let end = values.byte_offset();
                 at += i + end;
-                serde_json::from_str(&rest[..end]).map(|v| (value, v))
+                // Empty braces can be prose. A nonempty answer with the
+                // wrong schema must not let an example PASS decide instead.
+                if value.as_object().is_some_and(|object| object.is_empty()) {
+                    continue;
+                }
+                Ok((value, serde_json::from_str(&rest[..end])?))
             }
             // The rest of a reply that was cut off could say otherwise.
             // Once a quoted key starts an object, never search its broken
@@ -876,6 +881,17 @@ mod tests {
         read(format!("Not {pass} but {fail}")).unwrap_err();
         read(format!("{pass} {}", &fail[..20])).unwrap_err();
         read("{".repeat(3)).unwrap_err();
+    }
+    #[test]
+    fn invalid_verdict_cannot_be_ignored_next_to_a_pass() {
+        let pass = r#"{"verdict":"PASS","observed":"ok"}"#;
+        let fail = r#"{"verdict":"FAIL","reason":"wrong output"}"#;
+        for text in [
+            format!("Example: {pass}\nActual: {fail}"),
+            format!("{fail}\n{pass}"),
+        ] {
+            assert!(structured::<Verdict>(&text).is_err());
+        }
     }
     #[test]
     fn malformed_replies_cannot_supply_a_nested_verdict() {

@@ -46,7 +46,7 @@ class Element {
   }
 }
 
-function page() {
+function page(members = ["a"]) {
   const sent = [],
     written = [],
     handlers = {},
@@ -80,7 +80,7 @@ function page() {
     btoa,
     document: {
       querySelector: (s) => root.querySelector(s),
-      querySelectorAll: (s) => (s === ".member:checked" ? [{ value: "a" }] : []),
+      querySelectorAll: (s) => (s === ".member:checked" ? members.map((value) => ({ value })) : []),
       createElement: () => new Element(),
       addEventListener: (type, f) => (handlers[type] = f),
     },
@@ -578,4 +578,61 @@ test("format-only requests omit hidden suite details", () => {
   assert.equal(request.suite_path, "");
   assert.deepEqual(request.required, []);
   assert.equal(request.minimum, 1);
+});
+
+test("loading another worktree cannot reuse an earlier review", () => {
+  const p = page(["a", "b"]);
+  p.receive({
+    type: "profiles",
+    data: ["a", "b"].map((id) => ({ id, kind: "codex", online: true, label: id.toUpperCase() })),
+  });
+  p.receive({ type: "load", run: { ...run, mode: "code" }, events: [] });
+  p.$("#prompt").value = "edit here";
+  p.click("load", "2");
+  assert.equal(p.sent.at(-1).op, "load");
+  p.click("run");
+  p.$("#suite").value = "python";
+  p.$("#minimum").value = "1";
+  p.receive({
+    type: "load",
+    run: { ...run, run: "2", mode: "code", lead: "b", cwd: "D:\\w2" },
+    events: [],
+  });
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  assert.equal(p.sent.some((m) => m.op === "run"), false);
+  assert.equal(p.$("#prompt").value, "edit here");
+  p.click("run");
+  assert.match(p.$("#modal").innerHTML, /Orchestrator · B/);
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  assert.equal(p.sent.at(-1).parent, "2");
+  assert.equal(p.sent.at(-1).lead, "b");
+});
+
+test("a failed load releases the previous workflow for review", () => {
+  const p = page();
+  p.receive({ type: "load", run, events: [] });
+  p.$("#prompt").value = "keep this";
+  p.click("load", "2");
+  p.click("run");
+  assert.equal(p.$("#modal").open, false);
+  p.receive({ type: "error", op: "load", id: "2", text: "missing" });
+  p.click("run");
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  assert.equal(p.sent.at(-1).parent, "1");
+  assert.equal(p.sent.at(-1).goal, "keep this");
+});
+
+test("a change of orchestrator requires a fresh review", () => {
+  const p = page();
+  p.$("#leader").value = "a";
+  p.$("#prompt").value = "keep this";
+  p.click("run");
+  p.receive({ type: "profiles", data: [] });
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  assert.equal(p.sent.some((m) => m.op === "run"), false);
+  assert.equal(p.$("#prompt").value, "keep this");
 });

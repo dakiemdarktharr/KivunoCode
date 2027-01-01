@@ -1,5 +1,6 @@
 """Remember project code executed from another checkout, even after unloading."""
 
+import importlib.machinery
 import os
 import re
 import sys
@@ -93,7 +94,14 @@ def unverified_child(args, startup, top, others):
             if not value:
                 next(options, None)
     if watched:
-        return False
+        # A project can prepend another sitecustomize module or package.
+        # Resolve search entries from the child's cwd without importing it.
+        earlier = [os.path.abspath(os.path.join(cwd, p)) for p in paths[:paths.index(startup)]]
+        if not earlier:
+            return False
+        spec = importlib.machinery.PathFinder.find_spec("sitecustomize", earlier)
+        if spec is None or spec.loader is None:
+            return False
     # All relative paths are interpreted in the child's working directory.
     locations = [cwd, *(os.path.join(cwd, p) for p in paths if p)]
     if script:

@@ -30,6 +30,8 @@ let info = {},
   smokeText = "",
   pending = null,
   starting = false,
+  loadingRecord = null,
+  review = null,
   queueBlocked = false,
   retry = null,
   liveSnapshot = false,
@@ -459,6 +461,7 @@ function record(e) {
   $("#log").insertAdjacentHTML("afterbegin", row(e));
 }
 function dialog(title, html, action, label) {
+  review = null;
   modal.innerHTML = `<div class="head"><h2>${esc(title)}</h2><div class="grow"></div>${btn("dismiss", "x")}</div>${html}<div class="tools">${btn("dismiss", "x", "Cancel")}${btn(action, "arrow-right", label, "", "primary")}</div>`;
   if (!modal.open) modal.showModal();
 }
@@ -494,6 +497,7 @@ function restore(goal) {
 }
 function prepare() {
   if (starting) return;
+  if (loadingRecord) return toast("Wait for the workflow to load.");
   if (queued) return toast("One follow-up is already queued.");
   if (!profiles.some((a) => a.online)) return add();
   if (!$("#prompt").value.trim()) {
@@ -517,6 +521,7 @@ function prepare() {
     "dispatch",
     busy ? "Queue message" : "Start workflow",
   );
+  review = { run: active, lead, mode: $("#mode").value };
   if (coding) {
     $("#suite").onchange = () => {
       $("#declared").hidden = $("#suite").value === "diff";
@@ -536,7 +541,15 @@ function start(req) {
   send("run", req);
 }
 function dispatch() {
-  if (starting) return;
+  if (starting || loadingRecord || !modal.open || !review) return;
+  if (
+    review.run !== active ||
+    review.lead !== $("#leader").value ||
+    review.mode !== $("#mode").value
+  ) {
+    modal.close();
+    return toast("Workflow changed. Review the request again.");
+  }
   if (queueBlocked) {
     modal.close();
     return toast("Follow-up held. Review the blocked run.");
@@ -645,8 +658,11 @@ document.addEventListener("click", (e) => {
       show(id);
       break;
     case "load":
-      if (!busy && !starting) send("load", { id });
-      else toast("Finish this run before switching records.");
+      if (loadingRecord) return toast("Wait for the workflow to load.");
+      if (!busy && !starting) {
+        loadingRecord = id;
+        send("load", { id });
+      } else toast("Finish this run before switching records.");
       break;
     case "terminal":
       newTerm(id);
@@ -810,6 +826,8 @@ window.receive = (m) => {
       detail();
       break;
     case "load":
+      if (loadingRecord && loadingRecord !== m.run.run) break;
+      loadingRecord = null;
       reset();
       active = m.run;
       for (const e of m.events) append(e, true);
@@ -886,6 +904,7 @@ window.receive = (m) => {
       }
       break;
     case "error":
+      if (m.op === "load" && m.id === loadingRecord) loadingRecord = null;
       if (m.op === "open" && removeTerm(m.id)) {
         sidebar();
         layout();

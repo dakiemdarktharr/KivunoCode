@@ -2233,6 +2233,8 @@ fn node_helper_interpolation_and_index_division() -> Result<()> {
 #[test]
 fn node_helper_syntax_cannot_hide_real_early_exit() {
     for expression in [
+        "const x=(42+2) / 2;",
+        "if (true) /[/*]/.test('x');",
         "const arr=[42]; const x=arr[0]/2;",
         "const n=2; const path=`/api/${n}`;",
         "const s=`${1} //`;",
@@ -2327,4 +2329,86 @@ def load_tests(loader, tests, pattern):
     );
     assert_eq!(counts["passed"], 1);
     assert_eq!(counts["not_run"], 1);
+}
+
+#[test]
+fn python_shadowed_startup_inherited_path() {
+    foreign_import(
+        r#"import os
+        site = other.parent / 'site'
+        site.mkdir()
+        (site / 'sitecustomize.py').write_text('# project startup\n')
+        os.environ['PYTHONPATH'] = str(site) + os.pathsep + os.environ['PYTHONPATH']
+        subprocess.run([sys.executable,'-B','-c','import sample; assert sample.x == 1'], cwd=other, check=True)"#,
+    );
+}
+
+#[test]
+fn python_shadowed_startup_explicit_path() {
+    foreign_import(
+        r#"import os
+        site = other.parent / 'site' / 'sitecustomize'
+        site.mkdir(parents=True)
+        (site / '__init__.py').write_text('# project startup\n')
+        env = os.environ.copy()
+        env['PYTHONPATH'] = os.pathsep.join(['../site', env['PYTHONPATH'],str(other)])
+        subprocess.run([sys.executable,'-B','-c','import sample; assert sample.x == 1'], cwd=other, env=env, check=True)"#,
+    );
+}
+
+#[test]
+fn python_unrelated_search_path_keeps_tracking() -> Result<()> {
+    let body = case(
+        r#"    def test_child(self):
+        import pathlib, subprocess
+        other = pathlib.Path(subprocess.check_output(['git','rev-parse','--path-format=absolute','--git-common-dir'],text=True,encoding='utf-8').strip()).parent
+        site = other.parent / 'site'
+        site.mkdir()
+        env = os.environ.copy()
+        env['PYTHONPATH'] = str(site) + os.pathsep + env['PYTHONPATH']
+        subprocess.run([sys.executable,'-B','-c','pass'], cwd=other, env=env, check=True)
+"#,
+    );
+    Lab::new(&[("test_child.py", &body)]).run("1", json!({"suite":"python"}))
+}
+
+#[test]
+fn conflict_divider_with_text_is_not_a_heading() -> Result<()> {
+    let lab = Lab::new(&[(".gitattributes", "*.md -text\n")]);
+    let goal = edits(json!([
+        {"path":"heading.md","find":"","replace":"Title\r\n=======\r\n"},
+        {"path":"conflict.txt","find":"","replace":"======= chunk\n"},
+        {"path":"another.md","find":"","replace":"======= conflicting content\r\n"}
+    ]));
+    let error = lab
+        .run("1", json!({"suite":"diff","goal":goal}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("conflict.txt:1: leftover conflict marker"),
+        "{error}"
+    );
+    assert!(
+        error.contains("another.md:1: leftover conflict marker"),
+        "{error}"
+    );
+    assert!(!error.contains("heading.md:2:"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn node_grouped_division_before_comment() -> Result<()> {
+    let lab = Lab::new(&[
+        ("checks/good.cjs", "require('node:test')('math',()=>{});\n"),
+        (
+            "checks/ratio.cjs",
+            "const x=(42+2) / 2; // helper for node:test\nprocess.exit(0);\n",
+        ),
+    ]);
+    lab.run(
+        "1",
+        json!({"suite":"node","suite_path":"checks","required":["checks/good.cjs > math"]}),
+    )?;
+    assert_eq!(lab.counts("1")["passed"], 1);
+    Ok(())
 }

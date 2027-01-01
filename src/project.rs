@@ -434,7 +434,11 @@ pub fn whitespace(root: &Path) -> Result<()> {
             let staged = String::from_utf8_lossy(&staged.stdout).into_owned();
             let number: usize = number.parse()?;
             let marker = staged.split('\n').nth(number.saturating_sub(1));
-            dividers.push((name, marker.is_some_and(|m| m.starts_with('=')), line));
+            let heading = marker.is_some_and(|m| {
+                let text = m.strip_suffix('\r').unwrap_or(m);
+                !text.is_empty() && text.bytes().all(|b| b == b'=')
+            });
+            dividers.push((name, heading, line));
         } else if let Some(content) = content {
             // An attribute can replace the rule for CRLF.
             let crlf = content.strip_suffix('\r');

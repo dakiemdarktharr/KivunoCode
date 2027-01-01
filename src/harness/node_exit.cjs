@@ -18,7 +18,9 @@ function mentionsTests(source) {
   const pattern = /[=(:,;]\s*\/(?![/*])(?:\\.|[^\[\\/\r\n]|\[(?:\\.|[^\]\\\r\n])*\])+\//;
   // A variable or closing bracket can end an operand. A keyword such as "return" can
   // introduce a regex instead, so keep the conservative fallback there.
-  const division = /(?:[\d\]]|\b[\w$]+)\s*\/(?![/*])/;
+  // Only classify a parenthesized expression in an assignment. A bare
+  // closing parenthesis can also end an if condition before a regex.
+  const division = /(?:[\d\]]|\b[\w$]+|=\s*\([\w$.\s+*%-]+\))\s*\/(?![/*])/;
   const beforeExpression = /^(?:return|throw|yield|await|case|delete|void|typeof|new|in|of|instanceof|extends|default|else|do|break|continue|debugger)\b/;
   const tokens = new RegExp(
     [comments, strings, templates, pattern, division, /node:test|[\/\x60]/]
