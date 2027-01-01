@@ -255,18 +255,33 @@ pub fn proposed(root: &Path, edits: &[Edit], seen: &Changes) -> Result<Edited> {
             // Keep the line endings around the block, also in a file that mixes them.
             let lf = |s: &str| s.replace("\r\n", "\n");
             let crlf = |s: &str| lf(s).replace('\n', "\r\n");
-            let (find, replace) = if content.contains("\r\n") && content.contains(&crlf(&e.find)) {
-                (crlf(&e.find), crlf(&e.replace))
-            } else {
-                (lf(&e.find), lf(&e.replace))
-            };
             let normalized = lf(content);
-            let needle = lf(&find);
-            ensure!(
-                content.contains(&find) && normalized.find(&needle) == normalized.rfind(&needle),
-                "Expected one matching block in {path}"
-            );
-            *content = content.replacen(&find, &replace, 1);
+            let needle = lf(&e.find);
+            let start = normalized
+                .find(&needle)
+                .filter(|&i| normalized.rfind(&needle) == Some(i))
+                .with_context(|| format!("Expected one matching block in {path}"))?;
+            // Map the unique normalized match back to whole line endings in
+            // the original text, even if this block mixes CRLF and LF.
+            let original = |offset: usize| {
+                offset
+                    + content
+                        .match_indices("\r\n")
+                        .enumerate()
+                        .take_while(|(removed, (at, _))| at - removed < offset)
+                        .count()
+            };
+            let range = original(start)..original(start + needle.len());
+            let block = &content[range.clone()];
+            let replace = if content.contains("\r\n") && block == needle.replace('\n', "\r\n") {
+                crlf(&e.replace)
+            } else if block == needle {
+                lf(&e.replace)
+            } else {
+                // A mixed block has no single convention to impose.
+                e.replace.clone()
+            };
+            content.replace_range(range, &replace);
         }
     }
     let unique: BTreeSet<_> = staged.keys().map(|k| k.to_lowercase()).collect();
@@ -664,6 +679,40 @@ mod tests {
             path: "a.txt".into(),
             find: "a\nb".into(),
             replace: "c".into(),
+        };
+        assert!(apply(tmp.path(), &[edit], &mut Changes::new()).is_err());
+    }
+    #[test]
+    fn edits_match_mixed_line_endings() {
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init"]).unwrap();
+        let file = tmp.path().join("a.txt");
+        for (text, find, replace, result) in [
+            ("a\r\nb\nc", "a\r\nb\nc", "z", "z"),
+            (
+                "pre\na\nb\r\nc\r\n",
+                "a\nb\r\nc",
+                "x\ny\r\nz",
+                "pre\nx\ny\r\nz\r\n",
+            ),
+            ("\u{e9}\r\na\r\nb\nc!", "a\nb\nc", "z", "\u{e9}\r\nz!"),
+            ("a\r\nb\nc", "\nb\nc", "z", "az"),
+            ("a\nb\r\nc", "a\nb\nc", "z", "z"),
+        ] {
+            fs::write(&file, text).unwrap();
+            let edit = Edit {
+                path: "a.txt".into(),
+                find: find.into(),
+                replace: replace.into(),
+            };
+            apply(tmp.path(), &[edit], &mut Changes::new()).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), result);
+        }
+        fs::write(&file, "a\r\nb\nc\na\nb\nc").unwrap();
+        let edit = Edit {
+            path: "a.txt".into(),
+            find: "a\r\nb\nc".into(),
+            replace: "z".into(),
         };
         assert!(apply(tmp.path(), &[edit], &mut Changes::new()).is_err());
     }

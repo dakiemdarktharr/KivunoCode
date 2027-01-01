@@ -70,19 +70,28 @@ def unverified_child(args, startup, top, others):
     options = iter(command[1:])
     for item in options:
         arg = os.fsdecode(item)
-        if arg in ("-c", "-m", "-"):
+        if arg == "-":
             break
-        if arg in ("-W", "-X", "--check-hash-based-pycs"):
-            next(options, None)
-        elif arg == "--" or not arg.startswith("-"):
+        if arg == "--" or not arg.startswith("-"):
             script = os.fsdecode(next(options, "")) if arg == "--" else arg
             break
-        elif re.fullmatch(r"-[a-zA-Z]+", arg):
-            if "E" in arg or "I" in arg:
-                paths = []
-                watched = False
-            if "S" in arg:
-                watched = False
+        if arg == "--check-hash-based-pycs":
+            next(options, None)
+            continue
+        # Short options can be grouped. c/m end option parsing, and W/X
+        # take the rest of this argument or the following argument as data.
+        flags, *operand = re.split(r"([cmWX])", arg[1:], maxsplit=1)
+        if "E" in flags or "I" in flags:
+            paths = []
+            watched = False
+        if "S" in flags:
+            watched = False
+        if operand:
+            option, value = operand
+            if option in ("c", "m"):
+                break
+            if not value:
+                next(options, None)
     if watched:
         return False
     # All relative paths are interpreted in the child's working directory.

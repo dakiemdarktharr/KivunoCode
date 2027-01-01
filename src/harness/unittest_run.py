@@ -92,7 +92,7 @@ def identity(test):
 
 def cases(suite):
     for item in suite:
-        if isinstance(item, unittest.TestSuite):
+        if isinstance(item, unittest.BaseTestSuite):
             yield from cases(item)
         else:
             yield identity(item)

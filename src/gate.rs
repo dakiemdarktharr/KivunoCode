@@ -2254,3 +2254,77 @@ fn node_helper_syntax_cannot_hide_real_early_exit() {
         );
     }
 }
+
+#[test]
+fn python_combined_site_and_utf8_options() {
+    foreign_import(
+        r#"subprocess.run([sys.executable,"-BSXutf8","-c","import sample; assert sample.x == 1"], cwd=other, check=True)"#,
+    );
+}
+
+#[test]
+fn python_combined_site_and_command() {
+    foreign_import(
+        r#"subprocess.run([sys.executable,"-BScimport sample; assert sample.x == 1"], cwd=other, check=True)"#,
+    );
+}
+
+#[test]
+fn python_combined_site_and_separate_option_value() {
+    foreign_import(
+        r#"subprocess.run([sys.executable,"-BSX","utf8",other / "sample.py"], check=True)"#,
+    );
+}
+
+#[test]
+fn python_child_arguments_are_not_interpreter_flags() -> Result<()> {
+    let body = case(
+        r#"    def test_child(self):
+        import pathlib, subprocess
+        git = ["git","rev-parse","--path-format=absolute","--git-common-dir"]
+        other = pathlib.Path(subprocess.check_output(git, text=True, encoding="utf-8").strip()).parent
+        for flags in (['-BXSomeSetting','-c','pass'], ['-Bcpass','-S'], ['-BW','ignore','-c','pass']):
+            subprocess.run([sys.executable,*flags], cwd=other, check=True)
+"#,
+    );
+    Lab::new(&[("test_child.py", &body)]).run("1", json!({"suite":"python"}))
+}
+
+#[test]
+fn python_base_test_suite() -> Result<()> {
+    let body = case(
+        r#"    def test_one(self): self.assertEqual(2+2, 4)
+def load_tests(loader, tests, pattern):
+    return unittest.BaseTestSuite([T("test_one")])
+"#,
+    );
+    let lab = Lab::new(&[("test_base.py", &body)]);
+    lab.run(
+        "1",
+        json!({"suite":"python","required":["test_base.T.test_one"]}),
+    )?;
+    assert_eq!(lab.counts("1")["passed"], 1);
+    Ok(())
+}
+
+#[test]
+fn python_nested_base_suite_keeps_unfinished_cases() {
+    let body = case(
+        r#"    def run(self, result):
+        super().run(result)
+        result.stop()
+    def test_one(self): pass
+    def test_two(self): self.fail()
+def load_tests(loader, tests, pattern):
+    return unittest.BaseTestSuite([unittest.BaseTestSuite([T("test_one"), T("test_two")])])
+"#,
+    );
+    let lab = Lab::new(&[("test_base.py", &body)]);
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"python"}),
+        "did not finish: test_base.T.test_two",
+    );
+    assert_eq!(counts["passed"], 1);
+    assert_eq!(counts["not_run"], 1);
+}
