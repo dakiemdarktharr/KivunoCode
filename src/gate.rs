@@ -1534,3 +1534,18 @@ fn audit_overlapping_matches_are_ambiguous() -> Result<()> {
     assert_eq!(fs::read_to_string(lab.base().join("1/work/a.txt"))?, "aaa");
     Ok(())
 }
+
+#[test]
+fn python_spawn_reloads_the_runner_without_its_private_path() -> Result<()> {
+    let test = r#"import multiprocessing, unittest
+def child():
+    pass
+class T(unittest.TestCase):
+    def test_child(self):
+        process = multiprocessing.get_context("spawn").Process(target=child)
+        process.start()
+        process.join(30)
+        self.assertEqual(process.exitcode, 0)
+"#;
+    Lab::new(&[("test_spawn.py", test)]).run("1", json!({"suite":"python"}))
+}

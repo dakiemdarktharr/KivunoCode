@@ -9,8 +9,6 @@ import os
 import sys
 import unittest
 
-from import_watch import counterpart, watch
-
 # The worst outcome stands when subtests or fixtures report more than one.
 RANK = ("passed", "expected_failure", "skipped", "failed", "error")
 
@@ -186,4 +184,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Windows spawn replays this file as __mp_main__ with the project's path.
+    # The host helper is only needed by the interpreter running discovery.
+    from import_watch import counterpart, watch
     main()
