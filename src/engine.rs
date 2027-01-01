@@ -428,7 +428,29 @@ pub fn execute(
         .context("Workflow active in another window")?;
     let tip = lineage.join("latest.json");
     if !parent.is_null() {
-        let latest: String = serde_json::from_slice(&fs::read(&tip)?)?;
+        let latest: String = match fs::read(&tip) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            // A crash can leave run.json without the pointer. Only a unique end
+            // of this workflow may continue, while we hold its lock.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut runs = BTreeSet::new();
+                let mut parents = BTreeSet::new();
+                for entry in fs::read_dir(dir.parent().unwrap())? {
+                    let path = entry?.path().join("run.json");
+                    if path.try_exists()? {
+                        let run: V = serde_json::from_slice(&fs::read(path)?)?;
+                        if run["origin"] == origin {
+                            runs.insert(string(&run["run"]));
+                            parents.insert(string(&run["parent"]));
+                        }
+                    }
+                }
+                runs.retain(|id| !parents.contains(id));
+                ensure!(runs.len() == 1, "Cannot identify the most recent run");
+                runs.pop_first().unwrap()
+            }
+            Err(e) => return Err(e.into()),
+        };
         ensure!(
             latest == req.parent,
             "Continue from the most recent run of this workflow"

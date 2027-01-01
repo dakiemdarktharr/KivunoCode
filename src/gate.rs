@@ -1115,3 +1115,66 @@ fn python_prints_any_language() -> Result<()> {
     let lab = Lab::new(&[("test_sample.py", &case(body))]);
     lab.run("1", json!({"suite":"python"}))
 }
+
+#[test]
+fn case_rename_keeps_index_spelling() -> Result<()> {
+    for commit in [false, true] {
+        let lab = Lab::new(&[]);
+        lab.run("1", json!({"suite":"diff","goal":adds("Notes.txt")}))?;
+        let work = lab.base().join("1/work");
+        if commit {
+            git(&work, &["commit", "-m", "mine"])?;
+        }
+        fs::rename(work.join("Notes.txt"), work.join("NOTES.txt"))?;
+        lab.run(
+            "2",
+            json!({"suite":"diff","parent":"1","goal":adds("b.txt")}),
+        )?;
+        let edit = edits(json!([{"path":"NOTES.txt","find":"one","replace":"two"}]));
+        lab.run("3", json!({"suite":"diff","parent":"2","goal":edit}))?;
+        assert_eq!(git(&work, &["show", ":Notes.txt"])?, "two");
+        assert_eq!(git(&work, &["ls-files", "--", "NOTES.txt"])?, "");
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_tip_preserves_the_latest_run() -> Result<()> {
+    let lab = Lab::new(&[]);
+    lab.run("1", json!({"suite":"diff","goal":adds("a.txt")}))?;
+    let tip = lab.base().join("1/latest.json");
+    fs::remove_file(&tip)?;
+    let next = |parent: &str| json!({"suite":"diff","parent":parent,"goal":adds("b.txt")});
+    lab.run("2", next("1"))?;
+    assert_eq!(serde_json::from_slice::<String>(&fs::read(&tip)?)?, "2");
+    fs::remove_file(&tip)?;
+    let refused = lab.run("3", next("1")).unwrap_err();
+    assert!(refused.to_string().contains("most recent"), "{refused}");
+    lab.run(
+        "4",
+        json!({"suite":"diff","parent":"2","goal":adds("c.txt")}),
+    )
+}
+
+#[test]
+fn mixed_directory_case_stages_the_edited_bytes() -> Result<()> {
+    let lab = Lab::new(&[("Docs/a.md", "one\n")]);
+    let root = lab.root();
+    let blob = git(&root, &["rev-parse", "HEAD:Docs/a.md"])?;
+    git(
+        &root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},docs/b.md"),
+        ],
+    )?;
+    git(&root, &["commit", "-m", "mixed"])?;
+    git(&root, &["reset", "--hard"])?;
+    let edit = edits(json!([{"path":"Docs/b.md","find":"one","replace":"two"}]));
+    lab.run("1", json!({"suite":"diff","goal":edit}))?;
+    let work = lab.base().join("1/work");
+    assert_eq!(git(&work, &["show", ":docs/b.md"])?, "two");
+    Ok(())
+}

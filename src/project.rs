@@ -298,20 +298,46 @@ pub fn verify(root: &Path, seen: &Changes) -> Result<()> {
     }
     Ok(())
 }
+/// Windows can show a different spelling from Git, even for two paths in the
+/// same folder. Git pathspecs must use the index spelling to stage the right bytes.
+fn indexed_names(root: &Path, seen: &Changes) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    let wanted: BTreeMap<_, _> = seen.keys().map(|n| (n.to_lowercase(), n)).collect();
+    if !wanted.is_empty() {
+        let names = git(root, &["ls-files", "-z"])?;
+        for name in names.split_terminator('\0') {
+            let key = name.to_lowercase();
+            if let Some(path) = wanted.get(&key) {
+                if name != **path
+                    && root.join(path).canonicalize().ok() != root.join(name).canonicalize().ok()
+                {
+                    continue;
+                }
+                ensure!(
+                    out.insert(key, name.to_owned()).is_none(),
+                    "Conflicting case for {name}"
+                );
+            }
+        }
+    }
+    Ok(out)
+}
 /// The changes of an earlier run as they are now. A file that differs from its record was
 /// reviewed when it matches the Git index, also if it was removed there.
 pub fn reviewed(root: &Path, seen: &Changes) -> Result<Changes> {
+    let index = indexed_names(root, seen)?;
     let mut out = Changes::new();
     for (name, digest) in seen {
         let name = spelled(root, name, &Edited::new());
         let found = fs::read(safe_path(root, &name)?).ok().map(|d| hash(&d));
         if found.as_ref() != Some(digest) {
-            let indexed = !git(root, &["ls-files", "--", &name])?.is_empty();
-            if !indexed && found.is_none() {
+            let indexed = index.get(&name.to_lowercase());
+            if indexed.is_none() && found.is_none() {
                 continue;
             }
             ensure!(
-                indexed && git(root, &["diff", "--name-only", "--", &name])?.is_empty(),
+                indexed.is_some_and(|path| git(root, &["diff", "--name-only", "--", path])
+                    .is_ok_and(|s| s.is_empty())),
                 "Stale evidence for {name}. Restore the file, or stage your version with Git"
             );
         }
@@ -372,17 +398,21 @@ pub fn whitespace(root: &Path) -> Result<()> {
 }
 pub fn stage(root: &Path, seen: &Changes) -> Result<String> {
     // Windows accepts about 32,000 characters in one command, and a path has up to 220.
-    let names: Vec<_> = seen.keys().map(String::as_str).collect();
+    let index = indexed_names(root, seen)?;
+    let names: Vec<_> = seen
+        .keys()
+        .map(|n| index.get(&n.to_lowercase()).unwrap_or(n).as_str())
+        .collect();
     for part in names.chunks(100) {
         let add = ["-c", "core.safecrlf=false", "add", "--"];
         git(root, &[&add, part].concat())?;
     }
     whitespace(root)?;
-    let names = git(root, &["diff", "--cached", "--name-only", "-z"])?;
+    let staged = git(root, &["diff", "--cached", "--name-only", "-z"])?;
     // Git reports paths from the top of the repository.
     let prefix = git(root, &["rev-parse", "--show-prefix"])?;
-    let files = names.split_terminator('\0').collect::<BTreeSet<_>>();
-    let edited: BTreeSet<_> = seen.keys().map(|s| format!("{prefix}{s}")).collect();
+    let files = staged.split_terminator('\0').collect::<BTreeSet<_>>();
+    let edited: BTreeSet<_> = names.iter().map(|s| format!("{prefix}{s}")).collect();
     if let Some(other) = files.iter().find(|f| !edited.contains(**f)) {
         bail!("Staged paths differ from worker outputs: {other}");
     }
