@@ -18,10 +18,9 @@ function mentionsTests(source) {
   const pattern = /[=(:,;]\s*\/(?![/*])(?:\\.|[^\[\\/\r\n]|\[(?:\\.|[^\]\\\r\n])*\])+\//;
   const condition = /^(?:if|while|for|with|switch|catch|await)$/;
   const beforeExpression = /^(?:return|throw|yield|await|case|delete|void|typeof|new|in|of|instanceof|extends|default|else|do|break|continue|debugger|if|while|for|with|switch|catch)$/;
+  const literal = [strings, templates, pattern].map((part) => part.source).join("|");
   const tokens = new RegExp(
-    [comments, strings, templates, pattern, /node:test|[\w$]+|\S/]
-      .map((part) => part.source)
-      .join("|"),
+    [comments.source, `(?<literal>${literal})`, /node:test|\+\+|--|[\w$]+|\S/.source].join("|"),
     "g",
   );
   // Remember calls and grouped expressions through nested arguments and
@@ -29,6 +28,7 @@ function mentionsTests(source) {
   // regex instead of division, so keep the conservative fallback there.
   const parens = [];
   let previous = "",
+    end = 0,
     operand = false;
   for (const match of source.matchAll(tokens)) {
     const token = match[0];
@@ -38,11 +38,18 @@ function mentionsTests(source) {
       return source.includes("node:test", match.index);
     // The regex token can include the opening parenthesis.
     if (token.startsWith("(")) parens.push(!condition.test(previous));
-    operand =
-      token === ")"
-        ? parens.pop() === true
-        : token === "]" || (/^[\w$]+$/.test(token) && !beforeExpression.test(token));
+    if (token === ")") operand = parens.pop() === true;
+    else if (token === "++" || token === "--") {
+      // Postfix operators cannot cross a line terminator.
+      operand = operand && !/[\r\n\u2028\u2029]/.test(source.slice(end, match.index));
+    } else {
+      operand =
+        !!match.groups.literal ||
+        token === "]" ||
+        (/^[\w$]+$/.test(token) && !beforeExpression.test(token));
+    }
     previous = token;
+    end = match.index + token.length;
   }
   return false;
 }

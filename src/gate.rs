@@ -2233,6 +2233,11 @@ fn node_helper_interpolation_and_index_division() -> Result<()> {
 #[test]
 fn node_helper_syntax_cannot_hide_real_early_exit() {
     for expression in [
+        "const n='42' / 2;",
+        "const n=\"42\" / 2;",
+        "const n=`42` / 2;",
+        "const n=/42/ / 2;",
+        "let n=42; const x=n++ / 2;",
         "const x=Math.floor(42) / 2;",
         "if /* condition */ (Boolean(true)) /[/*]/.test('x');",
         "const x=(42+2) / 2;",
@@ -2500,4 +2505,208 @@ fn node_call_division_before_comment() -> Result<()> {
     assert_eq!(counts["passed"], 1);
     assert_eq!(counts["executed"], 1);
     Ok(())
+}
+
+fn fixture_reentry(setup: &str, stop: bool) -> Lab {
+    let body = format!(
+        r#"import unittest
+from other import Stop
+
+calls = 0
+class Optional(unittest.TestCase):
+    def test_first(self): self.fail("expected skip")
+    def test_second(self): self.fail("reached")
+{setup}
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([
+        Optional("test_first"), Stop("test_ok"), Optional("test_second")
+    ])
+"#
+    );
+    let other = format!(
+        r#"import unittest
+class Stop(unittest.TestCase):
+    def run(self, result):
+        super().run(result)
+        {}
+    def test_ok(self): pass
+"#,
+        if stop { "result.stop()" } else { "pass" }
+    );
+    if setup == CLASS_SKIP_ONCE {
+        Lab::new(&[(
+            "test_sample.py",
+            &body.replace("from other import Stop", &other),
+        )])
+    } else {
+        Lab::new(&[("test_sample.py", &body), ("other.py", &other)])
+    }
+}
+
+const CLASS_SKIP_ONCE: &str = r#"    @classmethod
+    def setUpClass(cls):
+        global calls
+        calls += 1
+        if calls == 1: raise unittest.SkipTest("offline")"#;
+const MODULE_SKIP_ONCE: &str = r#"def setUpModule():
+    global calls
+    calls += 1
+    if calls == 1: raise unittest.SkipTest("offline")"#;
+
+fn check_fixture_reentry(setup: &str) {
+    let lab = fixture_reentry(setup, true);
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"python"}),
+        "did not finish: test_sample.Optional.test_second",
+    );
+    assert_eq!(counts["passed"], 1);
+    assert_eq!(counts["skipped"], 1);
+    assert_eq!(counts["not_run"], 1);
+}
+
+#[test]
+fn python_fixture_class_reentry_after_stop() {
+    check_fixture_reentry(CLASS_SKIP_ONCE);
+}
+
+#[test]
+fn python_fixture_module_reentry_after_stop() {
+    check_fixture_reentry(MODULE_SKIP_ONCE);
+}
+
+#[test]
+fn python_fixture_reentry_without_stop() {
+    for setup in [CLASS_SKIP_ONCE, MODULE_SKIP_ONCE] {
+        let lab = fixture_reentry(setup, false);
+        let counts = lab.rejected("1", json!({"suite":"python"}), "1 failed");
+        assert_eq!(counts["passed"], 1);
+        assert_eq!(counts["skipped"], 1);
+        assert_eq!(counts["not_run"], 0);
+    }
+}
+
+#[test]
+fn python_fixture_skips_consecutive_and_repeated_groups() -> Result<()> {
+    let body = r#"import unittest
+class Optional(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): raise unittest.SkipTest("offline")
+    def test_one(self): self.fail()
+    def test_two(self): self.fail()
+class Normal(unittest.TestCase):
+    def test_ok(self): pass
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([Optional("test_one"), Optional("test_two"),
+        Normal("test_ok"), unittest.TestSuite([Optional("test_one")])])
+"#;
+    let lab = Lab::new(&[("test_group.py", body)]);
+    lab.run("1", json!({"suite":"python"}))?;
+    assert_eq!(lab.counts("1")["skipped"], 3);
+    assert_eq!(lab.counts("1")["passed"], 1);
+    Ok(())
+}
+
+#[test]
+fn node_literal_division_before_comment() -> Result<()> {
+    let lab = Lab::new(&[
+        ("minimal/good.cjs", "require('node:test')('one',()=>{});\n"),
+        (
+            "minimal/helper.cjs",
+            "const n='42' / 2; // helper for node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "minimal/double.js",
+            "const n=\"42\" /* number */ / 2; /* node:test */ process.exit(0);\n",
+        ),
+        (
+            "minimal/template.mjs",
+            "const n=`4${2}` / 2; // node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "minimal/regex.cjs",
+            "const n=/42/ / 2; // node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "minimal/postfix.cjs",
+            "let n=42; const x=n++ / 2; // node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "minimal/number.cjs",
+            "const n=42 / 2; // node:test\nprocess.exit(0);\n",
+        ),
+    ]);
+    lab.run(
+        "1",
+        json!({"suite":"node","suite_path":"minimal","required":["minimal/good.cjs > one"]}),
+    )?;
+    let counts = lab.counts("1");
+    assert_eq!(counts["executed"], 1);
+    assert_eq!(counts["passed"], 1);
+    Ok(())
+}
+
+#[test]
+fn python_fixture_stop_inside_group() {
+    let body = r#"import unittest
+class Normal(unittest.TestCase):
+    def test_ok(self): pass
+class Optional(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): raise unittest.SkipTest("offline")
+    def test_first(self): self.fail()
+    def test_last(self): self.fail()
+class StopSuite(unittest.TestSuite):
+    def run(self, result):
+        super().run(result)
+        result.stop()
+        return result
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([Normal("test_ok"), StopSuite([Optional("test_first")]),
+        Optional("test_last")])
+"#;
+    let lab = Lab::new(&[("test_group.py", body)]);
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"python"}),
+        "did not finish: test_group.Optional.test_last",
+    );
+    assert_eq!(counts["skipped"], 1);
+    assert_eq!(counts["not_run"], 1);
+}
+
+#[test]
+fn python_fixture_skip_does_not_cover_base_suite() -> Result<()> {
+    let body = r#"import unittest
+class T(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): raise unittest.SkipTest("offline")
+    def test_first(self): self.fail()
+    def test_last(self): pass
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([T("test_first"), unittest.BaseTestSuite([T("test_last")])])
+"#;
+    let lab = Lab::new(&[("test_group.py", body)]);
+    lab.run(
+        "1",
+        json!({"suite":"python","required":["test_group.T.test_last"]}),
+    )?;
+    assert_eq!(lab.counts("1")["skipped"], 1);
+    assert_eq!(lab.counts("1")["passed"], 1);
+    Ok(())
+}
+
+#[test]
+fn python_fixture_unhashable_class() -> Result<()> {
+    let body = r#"import unittest
+class Meta(type):
+    __hash__ = None
+class T(unittest.TestCase, metaclass=Meta):
+    def test_one(self): pass
+"#;
+    Lab::new(&[("test_meta.py", body)]).run(
+        "1",
+        json!({"suite":"python","required":["test_meta.T.test_one"]}),
+    )
 }

@@ -20,7 +20,7 @@ class Outcomes(unittest.TextTestResult):
         self.active = None
         self.seen = {}
         self.repeated = []
-        self.skipped_groups = set()
+        self.progress = []
         self.finished = Counter()
 
     def startTest(self, test):
@@ -61,7 +61,7 @@ class Outcomes(unittest.TextTestResult):
             self.note(test, "skipped")
         else:
             # `setUpClass (module.Class)` or `setUpModule (module)` stands for its tests.
-            self.skipped_groups.add(test.id())
+            self.progress.append(test.id())
 
     def addExpectedFailure(self, test, err):
         super().addExpectedFailure(test, err)
@@ -79,6 +79,7 @@ class Outcomes(unittest.TextTestResult):
     def stopTest(self, test):
         super().stopTest(test)
         case = identity(test)
+        self.progress.append(case)
         self.finished[case] += 1
         self.record(case[0], self.current or "error")
         self.active = None
@@ -86,8 +87,8 @@ class Outcomes(unittest.TextTestResult):
 
 def identity(test):
     # A public ID may be arbitrary or shared across classes.
-    cls = type(test)
-    return test.id(), cls.__module__, cls.__qualname__
+    # Test classes may have a metaclass that disables hashing.
+    return test.id(), id(type(test))
 
 
 def cases(suite):
@@ -95,7 +96,43 @@ def cases(suite):
         if isinstance(item, unittest.BaseTestSuite):
             yield from cases(item)
         else:
-            yield identity(item)
+            # BaseTestSuite runs cases directly without class/module fixtures.
+            owner = type(item) if isinstance(suite, unittest.TestSuite) else None
+            yield identity(item), owner
+
+
+def fixture_skips(discovered, result):
+    # Only infer a skipped group while execution agrees with discovery.
+    # Returning to a class or module after another group runs setup again.
+    pos = 0
+    for i, event in enumerate(result.progress):
+        if pos == len(discovered):
+            break
+        case, cls = discovered[pos]
+        if isinstance(event, tuple):
+            if event != case:
+                break
+            pos += 1
+            continue
+        if cls is None:
+            break
+        module = cls.__module__
+        by_module = event == f"setUpModule ({module})"
+        if not by_module and event != f"setUpClass ({module}.{cls.__qualname__})":
+            break
+        while pos < len(discovered):
+            current, owner = discovered[pos]
+            if owner is None:
+                break
+            same_group = owner.__module__ == module if by_module else owner is cls
+            if not same_group:
+                break
+            yield current
+            pos += 1
+            # A stop immediately after setup gives no evidence that the
+            # suite advanced past the first case in this group.
+            if result.shouldStop and i + 1 == len(result.progress):
+                break
 
 
 class Runner(unittest.TextTestRunner):
@@ -104,16 +141,13 @@ class Runner(unittest.TextTestRunner):
 
     def run(self, test):
         discovered = list(cases(test))
-        Runner.discovered = [key for key, _, _ in discovered]
+        Runner.discovered = [case[0] for case, _ in discovered]
         result = super().run(test)
-        missing = Counter(discovered) - result.finished
-        result.unfinished = []
-        for key, module, cls in missing.elements():
-            if (f"setUpModule ({module})" in result.skipped_groups or
-                    f"setUpClass ({module}.{cls})" in result.skipped_groups):
-                result.record(key, "skipped")
-            else:
-                result.unfinished.append(key)
+        for case in fixture_skips(discovered, result):
+            result.finished[case] += 1
+            result.record(case[0], "skipped")
+        missing = Counter(case for case, _ in discovered) - result.finished
+        result.unfinished = [key for key, _ in missing.elements()]
         return result
 
 
