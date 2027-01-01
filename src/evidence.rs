@@ -108,6 +108,9 @@ struct Report {
     runner: String,
     discovered: Vec<String>,
     outcomes: BTreeMap<String, Outcome>,
+    /// Additional executions with the same public test ID.
+    #[serde(default)]
+    repeated: Vec<(String, Outcome)>,
     /// Discovered tests, or whole test files, that ended without a result. A process can
     /// end early with status 0.
     unfinished: Vec<String>,
@@ -117,8 +120,13 @@ struct Report {
 }
 impl Report {
     fn note(&mut self, id: String, outcome: Outcome) {
-        let old = self.outcomes.entry(id).or_insert(outcome);
-        *old = outcome.max(*old);
+        use std::collections::btree_map::Entry;
+        match self.outcomes.entry(id) {
+            Entry::Occupied(old) => self.repeated.push((old.key().clone(), outcome)),
+            Entry::Vacant(slot) => {
+                slot.insert(outcome);
+            }
+        }
     }
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -155,6 +163,8 @@ pub struct Receipt {
     suite: Suite,
     counts: Option<Counts>,
     outcomes: BTreeMap<String, Outcome>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    repeated: Vec<(String, Outcome)>,
     acceptance: BTreeMap<String, V>,
     /// Problems the host saw outside the test results.
     problems: Vec<String>,
@@ -162,19 +172,35 @@ pub struct Receipt {
 }
 impl Receipt {
     fn load(&mut self, report: Report) {
-        let mut known: BTreeSet<_> = report.discovered.into_iter().collect();
-        known.extend(report.outcomes.keys().cloned());
-        let count = |o| report.outcomes.values().filter(|v| **v == o).count();
+        // Count executions, even when several cases share a public ID.
+        let mut missing = BTreeMap::<_, usize>::new();
+        for id in &report.discovered {
+            *missing.entry(id).or_default() += 1;
+        }
+        let results = || {
+            report
+                .outcomes
+                .iter()
+                .chain(report.repeated.iter().map(|(id, o)| (id, o)))
+        };
+        for (id, _) in results() {
+            if let Some(n) = missing.get_mut(id) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        let not_run = missing.values().sum::<usize>();
+        let finished = report.outcomes.len() + report.repeated.len();
+        let count = |o| results().filter(|(_, v)| **v == o).count();
         let skipped = count(Outcome::Skipped);
         self.counts = Some(Counts {
-            discovered: known.len(),
-            executed: report.outcomes.len() - skipped,
+            discovered: finished + not_run,
+            executed: finished - skipped,
             passed: count(Outcome::Passed),
             failed: count(Outcome::Failed),
             errors: count(Outcome::Error),
             skipped,
             expected_failures: count(Outcome::ExpectedFailure),
-            not_run: known.len() - report.outcomes.len(),
+            not_run,
         });
         if !report.unfinished.is_empty() {
             let few = report.unfinished.iter().take(5).cloned();
@@ -191,6 +217,15 @@ impl Receipt {
         }
         self.runner = report.runner;
         self.outcomes = report.outcomes;
+        self.repeated = report.repeated;
+        // Required IDs must pass every time. Keep the worst result under
+        // the public ID and preserve all other outcomes in the receipt.
+        for (id, outcome) in &mut self.repeated {
+            let worst = self.outcomes.entry(id.clone()).or_insert(*outcome);
+            if *outcome > *worst {
+                std::mem::swap(worst, outcome);
+            }
+        }
     }
     /// Every reason this receipt does not establish tested behavior.
     pub fn defects(&self) -> Vec<String> {
@@ -289,7 +324,7 @@ impl Receipt {
     /// Everything except the per-test map and the log, for events and reviewers.
     pub fn summary(&self) -> V {
         let mut v = self.full();
-        for key in ["outcomes", "log"] {
+        for key in ["outcomes", "repeated", "log"] {
             v.as_object_mut().unwrap().remove(key);
         }
         v
@@ -511,7 +546,11 @@ fn prepare(
                 bay.join("import_watch.py"),
                 include_str!("harness/import_watch.py"),
             )?;
-            c.arg("-B").arg(runner);
+            // -B blocks writes only. Use a fresh lookup path for this
+            // interpreter and its children to avoid stale ignored bytecode.
+            c.env("PYTHONPYCACHEPREFIX", bay.join("pycache"))
+                .arg("-B")
+                .arg(runner);
         }
         "node" => {
             let reporter = bay.join("node_reporter.mjs");

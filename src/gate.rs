@@ -967,6 +967,17 @@ fn finished_work_outlives_a_failed_neighbor() {
     assert_eq!(error.unwrap_err().to_string(), "provider error");
     assert_eq!(lab.event("1", "pass")["id"], "audit");
     assert!(lab.base().join("1/task-audit-1.json").exists());
+    let rows = events(&lab.base().join("1"));
+    let ended = rows
+        .iter()
+        .position(|e| e["id"] == "edit" && e["tag"] == "turn_failed");
+    let check = rows
+        .iter()
+        .position(|e| e["id"] == "review" && e["tag"] == "claim");
+    assert!(
+        ended.is_some() && ended < check,
+        "failed worker still active during review"
+    );
 }
 #[test]
 fn replies_with_prose_are_read() -> Result<()> {
@@ -1548,4 +1559,170 @@ class T(unittest.TestCase):
         self.assertEqual(process.exitcode, 0)
 "#;
     Lab::new(&[("test_spawn.py", test)]).run("1", json!({"suite":"python"}))
+}
+
+#[test]
+fn node_suites_cannot_satisfy_the_minimum() {
+    for title in ["'group/x.mjs'", "import.meta.filename"] {
+        let body = format!(
+            "describe({title}, () => {{it('one',()=>{{}})}})\nimport {{describe, it}} from 'node:test'\n"
+        );
+        let lab = Lab::new(&[("group/x.mjs", &body)]);
+        let counts = lab.rejected(
+            "1",
+            json!({"suite":"node","suite_path":"group","minimum":2}),
+            "1 effective passes, 2 required",
+        );
+        assert_eq!(counts["discovered"], 1);
+    }
+}
+
+#[test]
+fn node_repeated_titles_count_each_execution() -> Result<()> {
+    let body = "const {test} = require('node:test');\nfor (const i of [1,2]) test('positive', () => require('node:assert')(i > 0));\n";
+    let lab = Lab::new(&[("checks/demo.cjs", body)]);
+    lab.run("1",json!({"suite":"node","suite_path":"checks","minimum":2,"required":["checks/demo.cjs > positive"]}))?;
+    let counts = lab.counts("1");
+    assert_eq!(counts["discovered"], 2);
+    assert_eq!(counts["executed"], 2);
+    assert_eq!(counts["passed"], 2);
+    Ok(())
+}
+
+#[test]
+fn node_repeated_required_title_keeps_the_worst_result() {
+    for tests in [
+        "test.skip('same',()=>{}); test('same',()=>{});",
+        "test('same',()=>{}); test.skip('same',()=>{});",
+    ] {
+        let body = format!("const {{test}}=require('node:test');\n{tests}\n");
+        let lab = Lab::new(&[("test/demo.cjs", &body)]);
+        let counts = lab.rejected(
+            "1",
+            json!({"suite":"node","required":["test/demo.cjs > same"]}),
+            "Required test test/demo.cjs > same: \"skipped\"",
+        );
+        assert_eq!(counts["passed"], 1);
+        assert_eq!(counts["skipped"], 1);
+        assert_eq!(counts["executed"], 1);
+    }
+}
+
+#[test]
+fn python_repeated_id_cannot_hide_an_unfinished_case() {
+    let body = r#"import unittest
+class T(unittest.TestCase):
+    def run(self, result):
+        super().run(result)
+        result.stop()
+    def test_once(self): pass
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([T("test_once"), T("test_once")])
+"#;
+    let lab = Lab::new(&[("test_twice.py", body)]);
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"python"}),
+        "did not finish: test_twice.T.test_once",
+    );
+    assert_eq!(counts["discovered"], 2);
+    assert_eq!(counts["not_run"], 1);
+    assert_eq!(counts["passed"], 1);
+}
+
+#[test]
+fn python_repeated_ids_count_cases_not_subtests() -> Result<()> {
+    let body = r#"import unittest
+class T(unittest.TestCase):
+    def test_pair(self):
+        for n in [1,2]:
+            with self.subTest(n=n): self.assertTrue(n)
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([T("test_pair"), T("test_pair")])
+"#;
+    let lab = Lab::new(&[("test_pairs.py", body)]);
+    lab.run(
+        "1",
+        json!({"suite":"python","minimum":2,"required":["test_pairs.T.test_pair"]}),
+    )?;
+    assert_eq!(lab.counts("1")["passed"], 2);
+    Ok(())
+}
+
+#[test]
+fn cargo_repeated_target_ids_count_both_binaries() -> Result<()> {
+    let lab = Lab::new(&[
+        (
+            "Cargo.toml",
+            "[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n",
+        ),
+        ("src/main.rs", "fn main() {}\n#[test]\nfn one() {}\n"),
+        ("src/lib.rs", "#[test]\nfn one() {}\n"),
+    ]);
+    lab.run(
+        "1",
+        json!({"suite":"cargo","minimum":2,"required":["sample::one"]}),
+    )?;
+    assert_eq!(lab.counts("1")["passed"], 2);
+    Ok(())
+}
+
+#[test]
+fn python_ignores_stale_bytecode_in_tests_modules_and_children() -> Result<()> {
+    let body = r#"import unittest, sample, sys, subprocess
+class T(unittest.TestCase):
+    def test_local(self): self.assertEqual(sample.x,1)
+    def test_child(self):
+        self.assertEqual(subprocess.check_output([sys.executable,'-c','import sample;print(sample.x)']).strip(),b'1')
+    def test_source(self): self.assertEqual(2,1)
+"#;
+    let lab = Lab::new(&[
+        ("sample.py", "x=2\n"),
+        ("test_a.py", body),
+        (".gitignore", "__pycache__/\n"),
+    ]);
+    lab.run("1", json!({"suite":"diff","goal":"<edits>[]</edits>"}))?;
+    let work = lab.base().join("1/work");
+    // Seed the ignored cache with older, same-size code at the same timestamp.
+    let prepare = r#"import os, pathlib, py_compile
+for name in ['sample.py','test_a.py']:
+    p = pathlib.Path(name)
+    data, stat = p.read_bytes(), p.stat()
+    old = data.replace(b'x=2',b'x=1').replace(b'Equal(2,1)',b'Equal(1,1)')
+    assert data != old and len(data) == len(old)
+    p.write_bytes(old)
+    os.utime(p, ns=(stat.st_atime_ns,stat.st_mtime_ns))
+    py_compile.compile(name,doraise=True,invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+    p.write_bytes(data)
+    os.utime(p, ns=(stat.st_atime_ns,stat.st_mtime_ns))
+"#;
+    assert!(
+        command("python")
+            .current_dir(&work)
+            .args(["-B", "-c", prepare])
+            .status()?
+            .success()
+    );
+    let counts = lab.rejected(
+        "2",
+        json!({"suite":"python","parent":"1","goal":"<edits>[]</edits>"}),
+        "3 failed",
+    );
+    assert_eq!(counts["passed"], 0);
+    Ok(())
+}
+
+#[test]
+fn python_project_owns_the_import_watch_name() -> Result<()> {
+    let body = case(
+        "    def test_watch(self):\n        import import_watch\n        self.assertEqual(import_watch.value,123)\n",
+    );
+    let lab = Lab::new(&[
+        ("import_watch.py", "value = 123\n"),
+        ("test_value.py", &body),
+    ]);
+    lab.run(
+        "1",
+        json!({"suite":"python","required":["test_value.T.test_watch"]}),
+    )
 }

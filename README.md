@@ -38,7 +38,7 @@ The default check is `git diff --cached --check`. It finds whitespace errors and
 
 ### What counts as tested
 
-You declare the suite, its folder, required test IDs and the fewest passing tests before any agent starts. The host then records the outcome of each test through its own `unittest` runner, a `node --test` reporter or a libtest log. It does not read results from console output. `check.json` in the run folder holds the receipt with the exact Git tree, command, counts and outcome of every test.
+You declare the suite, its folder, required test IDs and the fewest passing tests before any agent starts. Each execution counts separately toward the minimum if it passes. When tests share a required ID, every one must pass. The host records the outcome of each test through its own `unittest` runner, a `node --test` reporter or a libtest log. It does not read results from console output. `check.json` in the run folder holds the receipt with the exact Git tree, command, counts and outcome of every test.
 
 A run is stopped, and nothing is pushed, when any of these apply.
 

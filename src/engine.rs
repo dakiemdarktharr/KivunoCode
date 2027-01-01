@@ -319,15 +319,27 @@ impl Run<'_> {
             &format!("{} · attempt {attempt}", a.label),
             json!({"account":a.id,"attempt":attempt,"spec":digest,"model":a.model}),
         )?;
+        let response = a.turn(&self.cwd, prompt, native, self.stop, |tag, msg| {
+            let _ = self.event(id, tag, msg);
+        });
         let Answer {
             text,
             model,
             session,
             input,
             output,
-        } = a.turn(&self.cwd, prompt, native, self.stop, |tag, msg| {
-            let _ = self.event(id, tag, msg);
-        })?;
+        } = match response {
+            Ok(answer) => answer,
+            Err(error) => {
+                self.journal.event(
+                    id,
+                    "turn_failed",
+                    "Provider turn failed",
+                    json!({"account":a.id}),
+                )?;
+                return Err(error);
+            }
+        };
         self.journal.event(
             id,
             "usage",

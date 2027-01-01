@@ -500,3 +500,27 @@ test("a fractional test minimum cannot start a run", () => {
   p.click("dispatch");
   assert.equal(p.sent.at(-1).minimum, 2);
 });
+
+test("a failed turn leaves the online list before the checker finishes", () => {
+  const p = page();
+  p.receive({
+    type: "profiles",
+    data: ["a", "b"].map((id) => ({
+      id, label: id, kind: "codex", online: true, skills: [], plugins: [],
+    })),
+  });
+  p.receive({ type: "running" });
+  p.event("lead", "user", run);
+  p.event("edit", "task", { priority: 3 });
+  p.event("audit", "task", { priority: 2 });
+  p.event("edit", "claim", { account: "b" });
+  p.event("audit", "claim", { account: "a" });
+  p.event("audit", "usage", { account: "a", input: 1, output: 1 });
+  p.event("edit", "turn_failed", { account: "b" });
+  p.event("review", "claim", { account: "b" });
+  p.click("tab", "b");
+  const html = p.$("#detail").innerHTML;
+  assert.match(html, />review</);
+  assert.doesNotMatch(html, />edit</);
+  assert.equal(p.read('tasks.get("edit").status'), "blocked");
+});

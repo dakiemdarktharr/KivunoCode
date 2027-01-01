@@ -300,6 +300,7 @@ function entry(e, full = false) {
       plan: "Orchestrator",
       complete: "Integrated result",
       blocked: "Needs attention",
+      turn_failed: "Turn failed",
       workspace: "Worktree",
       pass: "Reviewed",
       claim: "Assigned",
@@ -332,6 +333,7 @@ function append(e, replay = false) {
       t.owner = account(e.meta.account)?.label;
       t.status = "running";
     }
+    if (e.tag === "turn_failed") t.status = "blocked";
     if (e.tag === "pass") t.status = "pass";
     if (e.tag === "usage") t.model = e.meta.model;
     t.el.querySelector(".bar small").textContent = label(t);
@@ -406,7 +408,7 @@ function detail() {
     const sessions = new Map();
     for (const e of events) {
       if (e.tag === "claim" && e.meta?.account === a.id) sessions.set(e.id, e);
-      if (e.tag === "usage") sessions.delete(e.id);
+      if (e.tag === "usage" || e.tag === "turn_failed") sessions.delete(e.id);
     }
     const rate = (k) =>
       a.limits?.[k]?.usedPercent != null

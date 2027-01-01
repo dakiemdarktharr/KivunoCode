@@ -4,6 +4,7 @@ Kivuno sends the suite folder and a new report path on stdin. The report comes f
 the unittest result object. Text printed by the project never reaches it. The host
 derives all counts and the verdict from the recorded outcomes.
 """
+from collections import Counter
 import json
 import os
 import sys
@@ -14,14 +15,32 @@ RANK = ("passed", "expected_failure", "skipped", "failed", "error")
 
 
 class Outcomes(unittest.TextTestResult):
-    seen = {}
-    skipped_groups = []
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.active = None
+        self.seen = {}
+        self.repeated = []
+        self.skipped_groups = []
+
+    def startTest(self, test):
+        super().startTest(test)
+        self.active = test
+        self.current = None
+
+    def record(self, key, outcome):
+        if key in self.seen:
+            self.repeated.append((key, outcome))
+        else:
+            self.seen[key] = outcome
 
     def note(self, test, outcome):
         # A normal TestCase can itself have a method named test_case.
         parent = test.test_case if isinstance(test, unittest.case._SubTest) else test
-        key = parent.id()
-        self.seen[key] = max(self.seen.get(key, outcome), outcome, key=RANK.index)
+        if parent is self.active:
+            self.current = max(self.current or outcome, outcome, key=RANK.index)
+        else:
+            # Fixture errors can occur outside startTest / stopTest.
+            self.record(parent.id(), outcome)
 
     def addSuccess(self, test):
         super().addSuccess(test)
@@ -58,8 +77,8 @@ class Outcomes(unittest.TextTestResult):
 
     def stopTest(self, test):
         super().stopTest(test)
-        if test.id() not in self.seen:
-            self.note(test, "error")
+        self.record(test.id(), self.current or "error")
+        self.active = None
 
 
 def ids(suite):
@@ -77,9 +96,15 @@ class Runner(unittest.TextTestRunner):
     def run(self, test):
         Runner.discovered = list(ids(test))
         result = super().run(test)
-        for key in Runner.discovered:
-            if key.startswith(tuple(Outcomes.skipped_groups)):
-                Outcomes.seen.setdefault(key, "skipped")
+        missing = Counter(Runner.discovered)
+        missing.subtract(result.seen.keys())
+        missing.subtract(key for key, _ in result.repeated)
+        result.unfinished = []
+        for key in missing.elements():
+            if key.startswith(tuple(result.skipped_groups)):
+                result.record(key, "skipped")
+            else:
+                result.unfinished.append(key)
         return result
 
 
@@ -174,8 +199,9 @@ def main():
     report = {
         "runner": "Python " + sys.version.split()[0],
         "discovered": Runner.discovered,
-        "outcomes": Outcomes.seen,
-        "unfinished": [i for i in Runner.discovered if i not in Outcomes.seen],
+        "outcomes": done.result.seen,
+        "repeated": done.result.repeated,
+        "unfinished": done.result.unfinished,
         "strays": sorted(foreign),
     }
     with open(spec["report"], "x", encoding="utf-8") as f:
@@ -186,5 +212,8 @@ def main():
 if __name__ == "__main__":
     # Windows spawn replays this file as __mp_main__ with the project's path.
     # The host helper is only needed by the interpreter running discovery.
-    from import_watch import counterpart, watch
+    # Keep the project's import_watch name available for its own modules.
+    import runpy
+    helper = runpy.run_path(os.path.join(os.path.dirname(__file__), "import_watch.py"))
+    counterpart, watch = helper["counterpart"], helper["watch"]
     main()

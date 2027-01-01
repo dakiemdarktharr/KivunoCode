@@ -5,10 +5,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const RANK = ["passed", "expected_failure", "skipped", "failed", "error"];
-
 export default async function* report(events) {
   const outcomes = new Map();
+  const repeated = [];
   const possibleWrappers = [];
   const tested = new Set();
   const stack = [];
@@ -31,11 +30,8 @@ export default async function* report(events) {
     return result;
   };
   const note = (id, outcome) => {
-    const old = outcomes.get(id) ?? outcome;
-    outcomes.set(
-      id,
-      RANK.indexOf(outcome) > RANK.indexOf(old) ? outcome : old,
-    );
+    if (outcomes.has(id)) repeated.push([id, outcome]);
+    else outcomes.set(id, outcome);
   };
   for await (const { type, data } of events) {
     if (type === "test:summary" && data.file && data.counts?.tests > 0)
@@ -50,6 +46,7 @@ export default async function* report(events) {
     const parent = stack[data.nesting - 1];
     const file = data.file ? name(data.file) : "";
     const wrapper =
+      data.details?.type !== "suite" &&
       data.nesting === 0 &&
       data.file &&
       // A file wrapper and a real test can share this location and name.
@@ -107,7 +104,8 @@ export default async function* report(events) {
     .map((f) => name(fs.readFileSync(path.join(here, f), "utf8")));
   yield JSON.stringify({
     runner: `Node ${process.version}`,
-    discovered: [...outcomes.keys(), ...empty],
+    discovered: [...outcomes.keys(), ...repeated.map(([id]) => id), ...empty],
+    repeated,
     outcomes: Object.fromEntries(outcomes),
     unfinished: early.sort(),
   });
