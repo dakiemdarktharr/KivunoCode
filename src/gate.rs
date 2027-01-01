@@ -304,6 +304,18 @@ fn node_early_exit() -> Result<()> {
         ),
         ("top", format!("{head}{bad}process.exit(0);\n")),
         ("first", format!("process.exit(0);\n{head}{bad}")),
+        (
+            "comment",
+            format!("// node:test\nprocess.exit(0);\n{head}{bad}"),
+        ),
+        (
+            "quoted",
+            format!("const url = 'https://local/'; process.exit(0); {head}{bad}"),
+        ),
+        (
+            "pattern",
+            format!("const re = /[/*]/; process.exit(0); {head}{bad} /* end */"),
+        ),
     ] {
         let file = format!("checks/{name}.js");
         let lab = Lab::new(&[good, (&file, &text)]);
@@ -1817,6 +1829,17 @@ fn subfolder_case_changed_on_disk_is_still_a_project() -> Result<()> {
 
 #[test]
 fn python_private_child_path_points_to_other_checkout() {
+    foreign_python_path("PYTHONPATH");
+}
+
+#[cfg(windows)]
+#[test]
+fn python_mixed_case_child_path() {
+    foreign_python_path("PythonPath");
+    foreign_python_path("pythonpath");
+}
+
+fn foreign_python_path(key: &str) {
     let test = r#"import pathlib, subprocess, sys, unittest
 class T(unittest.TestCase):
     def test_old(self):
@@ -1825,11 +1848,79 @@ class T(unittest.TestCase):
         subprocess.run([sys.executable,"-B","-c","import sample; assert sample.x == 1"],
                        check=True,env={"PYTHONPATH":str(other / "src")})
 "#;
-    let lab = Lab::new(&[("src/sample.py", "x = 1\n"), ("test_a.py", test)]);
+    let test = test.replace("PYTHONPATH", key);
+    let lab = Lab::new(&[("src/sample.py", "x = 1\n"), ("test_a.py", &test)]);
     let goal = edits(json!([{"path":"src/sample.py","find":"x = 1","replace":"x = 2"}]));
     lab.rejected(
         "1",
         json!({"suite":"python","goal":goal}),
         "another checkout",
     );
+}
+
+fn check_changed_index_flag(flag: &str) {
+    let test = format!(
+        r#"import pathlib, subprocess, unittest
+class T(unittest.TestCase):
+    def test_generated_config(self):
+        subprocess.run(["git", "update-index", "{flag}", "sample.txt"], check=True)
+        path = pathlib.Path("sample.txt")
+        path.write_text("0")
+        self.assertEqual(path.read_text(), "0")
+"#
+    );
+    let lab = Lab::new(&[("sample.txt", "1"), ("test_generated.py", &test)]);
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"python","goal":adds("edit.txt")}),
+        "Git does not compare sample.txt with its tree",
+    );
+    assert_eq!(counts["passed"], 1);
+}
+
+#[test]
+fn index_flag_assume_unchanged_during_tests() {
+    check_changed_index_flag("--assume-unchanged");
+}
+
+#[test]
+fn index_flag_skip_worktree_during_tests() {
+    check_changed_index_flag("--skip-worktree");
+}
+
+#[test]
+fn node_helper_comments_are_not_tests() -> Result<()> {
+    let lab = Lab::new(&[
+        ("extra/good.cjs", "require('node:test')('ok', () => {});\n"),
+        (
+            "extra/helper.cjs",
+            "// Helper for node:test cases.\nprocess.exit(0);\n",
+        ),
+        (
+            "extra/block.js",
+            "/*\n require('node:test')('example',()=>{});\n*/\nprocess.exit(0);\n",
+        ),
+        (
+            "extra/trailing.mjs",
+            "process.exit(0); // node:test helper\n",
+        ),
+        (
+            "extra/template.cjs",
+            "const s = `https://local/`; // node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "extra/math.js",
+            "const n = 3 / 2; // node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "extra/regex.js",
+            "const re = /[/*]/; // node:test\nprocess.exit(0);\n",
+        ),
+    ]);
+    lab.run(
+        "1",
+        json!({"suite":"node","suite_path":"extra","required":["extra/good.cjs > ok"]}),
+    )?;
+    assert_eq!(lab.counts("1")["passed"], 1);
+    Ok(())
 }

@@ -5,6 +5,32 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { isMainThread } = require("node:worker_threads");
 
+// A file can exit before it loads node:test. Ignore mentions in comments,
+// but keep quoted module names and comment delimiters inside strings.
+function mentionsTests(source) {
+  if (!source.includes("node:test")) return false;
+  const comments = /\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?\*\//;
+  const strings = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'/;
+  const templates = /\x60(?:\\[\s\S]|[^\x60\\$]|\$(?!\{))*\x60/;
+  // Distinguish common regex literals and numeric division from comments.
+  const pattern = /[=(:,;]\s*\/(?![/*])(?:\\.|[^\[\\/\r\n]|\[(?:\\.|[^\]\\\r\n])*\])+\//;
+  const division = /\d\s*\/(?![/*])/;
+  const tokens = new RegExp(
+    [comments, strings, templates, pattern, division, /node:test|[\/\x60]/]
+      .map((part) => part.source)
+      .join("|"),
+    "g",
+  );
+  for (const match of source.matchAll(tokens)) {
+    const token = match[0];
+    // A slash might open a regular expression, and templates can nest.
+    // Preserve the conservative check where comment boundaries are unclear.
+    if (token.length === 1) return source.includes("node:test", match.index);
+    if (!token.startsWith("/") && token.includes("node:test")) return true;
+  }
+  return false;
+}
+
 // Node emits `beforeExit` only when nothing is left to do.
 let finished = false;
 if (process.env.NODE_TEST_CONTEXT && isMainThread) {
@@ -22,7 +48,7 @@ if (process.env.NODE_TEST_CONTEXT && isMainThread) {
     const tests =
       process.moduleLoadList?.includes(
         "NativeModule internal/test_runner/harness",
-      ) || fs.readFileSync(file, "utf8").includes("node:test");
+      ) || mentionsTests(fs.readFileSync(file, "utf8"));
     // The reporter reads the files that its own process started.
     const mark = `${process.ppid}-${process.pid}.early`;
     if (tests) fs.writeFileSync(path.join(__dirname, mark), file);

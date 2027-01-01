@@ -499,14 +499,12 @@ pub fn settled(root: &Path, tree: &str, untracked: bool) -> Result<()> {
         !tree.is_empty() && git(root, &["write-tree"])? == tree,
         "Staged tree changed since checks"
     );
-    if untracked {
-        // Git reports no difference for a file that is left out of the checkout or that it
-        // was told to assume unchanged.
-        let top = git(root, &["rev-parse", "--show-toplevel"])?;
-        let list = git(Path::new(&top), &["ls-files", "-v"])?;
-        if let Some(line) = list.lines().find(|l| !l.starts_with('H')) {
-            bail!("Git does not compare {} with its tree", &line[2..]);
-        }
+    // Git reports no difference for a file that is left out of the checkout or that it
+    // was told to assume unchanged.
+    let top = git(root, &["rev-parse", "--show-toplevel"])?;
+    let list = git(Path::new(&top), &["ls-files", "-v"])?;
+    if let Some(line) = list.lines().find(|l| !l.starts_with('H')) {
+        bail!("Git does not compare {} with its tree", &line[2..]);
     }
     let files = if untracked { "all" } else { "no" };
     let status = git(

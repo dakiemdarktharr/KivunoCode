@@ -38,8 +38,14 @@ def unverified_child(args, startup, top, others):
     if not re.fullmatch(r"pythonw?(?:\d+(?:\.\d+)?)?(?:\.exe)?", name, re.I):
         return False
     cwd = os.fsdecode(cwd) if cwd else os.getcwd()
-    paths = (os.environ if env is None else env).get("PYTHONPATH", "").split(os.pathsep)
-    watched = startup in paths
+    if env is not None and os.name == "nt":
+        # A custom dict can preserve mixed case even though Windows treats
+        # these as the same key. Do not change the child's environment.
+        values = [env[k] for k in env if k.upper() == "PYTHONPATH"]
+    else:
+        values = [(os.environ if env is None else env).get("PYTHONPATH", "")]
+    paths = [p for value in values for p in value.split(os.pathsep)]
+    watched = len(values) == 1 and startup in paths
     script = None
     options = iter(command[1:])
     for item in options:
