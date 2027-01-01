@@ -2233,6 +2233,8 @@ fn node_helper_interpolation_and_index_division() -> Result<()> {
 #[test]
 fn node_helper_syntax_cannot_hide_real_early_exit() {
     for expression in [
+        "const x=Math.floor(42) / 2;",
+        "if /* condition */ (Boolean(true)) /[/*]/.test('x');",
         "const x=(42+2) / 2;",
         "if (true) /[/*]/.test('x');",
         "const arr=[42]; const x=arr[0]/2;",
@@ -2410,5 +2412,92 @@ fn node_grouped_division_before_comment() -> Result<()> {
         json!({"suite":"node","suite_path":"checks","required":["checks/good.cjs > math"]}),
     )?;
     assert_eq!(lab.counts("1")["passed"], 1);
+    Ok(())
+}
+
+#[test]
+fn subfolder_relative_diff_reads_staged_headings() -> Result<()> {
+    let lab = Lab::new(&[("sub/old.md", "One\n"), ("deep/project/old.md", "Two\n")]);
+    git(&lab.root(), &["config", "diff.relative", "true"])?;
+    for (id, folder, name) in [
+        ("1", "sub", "heading.md"),
+        ("2", "deep/project", "docs/another heading.md"),
+    ] {
+        let goal = edits(json!([{"path":name,"find":"","replace":"Title\n=======\n"}]));
+        lab.run_in(
+            &lab.root().join(folder),
+            id,
+            json!({"suite":"diff","goal":goal}),
+        )?;
+        let work = lab.base().join(id).join("work");
+        assert_eq!(
+            git(&work, &["show", &format!(":{folder}/{name}")])?.replace("\r\n", "\n"),
+            "Title\n======="
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn subfolder_relative_diff_cannot_mask_conflicts() -> Result<()> {
+    let lab = Lab::new(&[
+        ("heading.md", "Title\n=======\n"),
+        ("sub/heading.md", "Title\n"),
+    ]);
+    let root = lab.root();
+    git(&root, &["config", "diff.relative", "true"])?;
+    fs::write(root.join("sub/heading.md"), "Title\n======= conflict\n")?;
+    git(&root, &["add", "--", "sub/heading.md"])?;
+    let error = whitespace(&root.join("sub")).unwrap_err().to_string();
+    assert!(
+        error.contains("sub/heading.md:2: leftover conflict marker"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn node_call_division_before_comment() -> Result<()> {
+    let lab = Lab::new(&[
+        (
+            "comparison/good.cjs",
+            "require('node:test')('normal',()=>{});\n",
+        ),
+        (
+            "comparison/nontest.cjs",
+            "const x=Math.floor(42) / 2; // helper for node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "comparison/nested.mjs",
+            "const x = Math.max(1, Number('42'))/2; /* node:test */ process.exit(0);\n",
+        ),
+        (
+            "comparison/call.js",
+            "function value(){return 42} const x=value() /* unit */ / 2; // node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "comparison/inner.cjs",
+            "const x=Math.floor((42+2) / 2) / 3; // node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "comparison/chain.cjs",
+            "const x=Math.PI / (Math.floor(42)+1) / 2; // node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "comparison/plain.cjs",
+            "const x=42 / 2; // helper for node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "comparison/neutral.cjs",
+            "const x=Math.floor(42) / 2; // helper\nprocess.exit(0);\n",
+        ),
+    ]);
+    lab.run(
+        "1",
+        json!({"suite":"node","suite_path":"comparison","required":["comparison/good.cjs > normal"]}),
+    )?;
+    let counts = lab.counts("1");
+    assert_eq!(counts["passed"], 1);
+    assert_eq!(counts["executed"], 1);
     Ok(())
 }

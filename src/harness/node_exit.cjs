@@ -16,25 +16,33 @@ function mentionsTests(source) {
   const templates = /\x60(?:\\[\s\S]|[^\x60\\$]|\$(?!\{)|\$\{[^{}'"\\/\x60]*\})*\x60/;
   // Distinguish common regex literals and division from comments.
   const pattern = /[=(:,;]\s*\/(?![/*])(?:\\.|[^\[\\/\r\n]|\[(?:\\.|[^\]\\\r\n])*\])+\//;
-  // A variable or closing bracket can end an operand. A keyword such as "return" can
-  // introduce a regex instead, so keep the conservative fallback there.
-  // Only classify a parenthesized expression in an assignment. A bare
-  // closing parenthesis can also end an if condition before a regex.
-  const division = /(?:[\d\]]|\b[\w$]+|=\s*\([\w$.\s+*%-]+\))\s*\/(?![/*])/;
-  const beforeExpression = /^(?:return|throw|yield|await|case|delete|void|typeof|new|in|of|instanceof|extends|default|else|do|break|continue|debugger)\b/;
+  const condition = /^(?:if|while|for|with|switch|catch|await)$/;
+  const beforeExpression = /^(?:return|throw|yield|await|case|delete|void|typeof|new|in|of|instanceof|extends|default|else|do|break|continue|debugger|if|while|for|with|switch|catch)$/;
   const tokens = new RegExp(
-    [comments, strings, templates, pattern, division, /node:test|[\/\x60]/]
+    [comments, strings, templates, pattern, /node:test|[\w$]+|\S/]
       .map((part) => part.source)
       .join("|"),
     "g",
   );
+  // Remember calls and grouped expressions through nested arguments and
+  // comments. A closing control condition (if, while, ...) can precede a
+  // regex instead of division, so keep the conservative fallback there.
+  const parens = [];
+  let previous = "",
+    operand = false;
   for (const match of source.matchAll(tokens)) {
     const token = match[0];
-    // A slash might open a regular expression, and templates can nest.
-    // Preserve the conservative check where comment boundaries are unclear.
-    if (token.length === 1 || beforeExpression.test(token))
+    if (token.startsWith("//") || token.startsWith("/*")) continue;
+    if (token.includes("node:test")) return true;
+    if (token === "\x60" || (token === "/" && !operand))
       return source.includes("node:test", match.index);
-    if (!token.startsWith("/") && token.includes("node:test")) return true;
+    // The regex token can include the opening parenthesis.
+    if (token.startsWith("(")) parens.push(!condition.test(previous));
+    operand =
+      token === ")"
+        ? parens.pop() === true
+        : token === "]" || (/^[\w$]+$/.test(token) && !beforeExpression.test(token));
+    previous = token;
   }
   return false;
 }

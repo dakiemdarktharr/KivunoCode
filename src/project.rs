@@ -413,7 +413,17 @@ pub fn whitespace(root: &Path) -> Result<()> {
         &["config", "--get", "--default", "", "core.whitespace"],
     )?;
     let rules = format!("core.whitespace={rules},cr-at-eol");
-    let args = ["-c", &rules, "diff", "--no-color", "--cached", "--check"];
+    // git show :path always expects a repository-relative index name,
+    // including when diff.relative is set and the project is a subfolder.
+    let args = [
+        "-c",
+        &rules,
+        "diff",
+        "--no-relative",
+        "--no-color",
+        "--cached",
+        "--check",
+    ];
     let out = git_command(root, &args).output()?;
     if out.status.success() {
         return Ok(());
@@ -431,13 +441,15 @@ pub fn whitespace(root: &Path) -> Result<()> {
         if let Some(at) = line.strip_suffix(": leftover conflict marker") {
             let (name, number) = at.rsplit_once(':').context("Unreadable git diff")?;
             let staged = git_command(root, &["show", &format!(":{name}")]).output()?;
-            let staged = String::from_utf8_lossy(&staged.stdout).into_owned();
+            let staged_ok = staged.status.success();
+            let staged = String::from_utf8_lossy(&staged.stdout);
             let number: usize = number.parse()?;
             let marker = staged.split('\n').nth(number.saturating_sub(1));
-            let heading = marker.is_some_and(|m| {
-                let text = m.strip_suffix('\r').unwrap_or(m);
-                !text.is_empty() && text.bytes().all(|b| b == b'=')
-            });
+            let heading = staged_ok
+                && marker.is_some_and(|m| {
+                    let text = m.strip_suffix('\r').unwrap_or(m);
+                    !text.is_empty() && text.bytes().all(|b| b == b'=')
+                });
             dividers.push((name, heading, line));
         } else if let Some(content) = content {
             // An attribute can replace the rule for CRLF.
