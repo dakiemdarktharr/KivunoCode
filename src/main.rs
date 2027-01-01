@@ -198,14 +198,7 @@ impl Host {
                     !self.busy.load(Ordering::SeqCst),
                     "One orchestrator per window"
                 );
-                let mut accounts = self.accounts.lock().unwrap().clone();
-                accounts.retain(|a| req.accounts.contains(&a.id));
-                // The run reads the limits again before it starts and names a profile without
-                // capacity. The limits known here can be out of date.
-                ensure!(
-                    !accounts.is_empty() && accounts.iter().all(|a| a.online),
-                    "Select a connected subscription"
-                );
+                let mut accounts = selected(&self.accounts.lock().unwrap(), &req)?;
                 ensure!(
                     accounts
                         .iter()
@@ -241,6 +234,17 @@ impl Host {
         }
         Ok(())
     }
+}
+/// The profiles of a request. The run reads the limits again before it starts and names a
+/// profile without capacity. The limits known here can be out of date.
+fn selected(list: &[Account], r: &Request) -> Result<Vec<Account>> {
+    let mut list = list.to_vec();
+    list.retain(|a| r.accounts.contains(&a.id));
+    ensure!(
+        !list.is_empty() && list.iter().all(|a| a.online),
+        "Select a connected subscription"
+    );
+    Ok(list)
 }
 fn vetted(r: &Request) -> bool {
     r.confirmed && (r.repo.is_empty() || r.approve_push)

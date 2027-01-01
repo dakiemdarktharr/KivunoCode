@@ -94,10 +94,34 @@ impl Plan {
     }
 }
 fn structured<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
-    let a = s.find('{').context("Expected a JSON object")?;
-    let b = s.rfind('}').context("Incomplete JSON object")?;
-    ensure!(b >= a, "Invalid response");
-    Ok(serde_json::from_str(&s[a..=b])?)
+    let mut found = None;
+    let mut error = anyhow::anyhow!("Expected a JSON object");
+    let mut at = 0;
+    // A reply can have text around the object, also with braces of its own.
+    while let Some(i) = s[at..].find('{') {
+        let rest = &s[at + i..];
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<V>();
+        let parsed = match values.next() {
+            Some(Ok(_)) => {
+                let end = values.byte_offset();
+                at += i + end;
+                serde_json::from_str(&rest[..end])
+            }
+            Some(Err(e)) => {
+                at += i + 1;
+                Err(e)
+            }
+            None => break,
+        };
+        match parsed {
+            Ok(v) => {
+                ensure!(found.is_none(), "Expected one JSON object, found more");
+                found = Some(v);
+            }
+            Err(e) => error = e.into(),
+        }
+    }
+    found.ok_or(error)
 }
 #[derive(Deserialize, Serialize)]
 struct Product {
@@ -171,6 +195,39 @@ fn last_event(dir: &Path) -> Option<V> {
         span *= 8;
     }
 }
+/// What later runs of a workflow need from `last` and every run before it, oldest first. A
+/// run that failed early has none of it.
+fn lineage(base: &Path, last: &str) -> Vec<V> {
+    let mut runs = vec![];
+    let mut id = last.to_owned();
+    while let Ok(dir) = previous(base, &id) {
+        let mut rows = events(&dir);
+        rows.retain(|e| {
+            let tag = e["tag"].as_str().unwrap_or_default();
+            matches!(tag, "user" | "task" | "pass" | "claim" | "usage")
+        });
+        runs.push(rows);
+        let run = fs::read(dir.join("run.json")).unwrap_or_default();
+        let run: V = serde_json::from_slice(&run).unwrap_or_default();
+        let parent = string(&run["parent"]);
+        // A parent is always older.
+        if parent.parse::<u128>().ok() >= id.parse().ok() {
+            break;
+        }
+        id = parent;
+    }
+    runs.into_iter().rev().flatten().collect()
+}
+/// A window holds this lock during a run.
+fn live(base: &Path, run: &V) -> bool {
+    let Ok(dir) = previous(base, &string(&run["origin"])) else {
+        return false;
+    };
+    let latest = fs::read(dir.join("latest.json")).unwrap_or_default();
+    serde_json::from_slice::<V>(&latest).is_ok_and(|v| v == run["run"])
+        && fs::File::open(dir.join("workflow.lock"))
+            .is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+}
 pub fn history(base: &Path) -> Vec<V> {
     let mut list = vec![];
     for entry in fs::read_dir(base).into_iter().flatten().flatten() {
@@ -183,6 +240,8 @@ pub fn history(base: &Path) -> Vec<V> {
             let last = string(&last["tag"]);
             r["state"] = json!(if matches!(last.as_str(), "complete" | "blocked") {
                 last.as_str()
+            } else if live(base, &r) {
+                "running"
             } else {
                 "interrupted"
             });
@@ -233,12 +292,15 @@ impl Run<'_> {
         resume: bool,
     ) -> Result<String> {
         self.active()?;
+        let mine =
+            |r: &V, tag: &str| r["id"] == id && r["tag"] == tag && r["meta"]["account"] == a.id;
+        // A session that two turns in a row could not use may be gone.
         let session = self
             .prior
             .iter()
-            .rev()
-            .find(|r| r["id"] == id && r["tag"] == "usage" && r["meta"]["account"] == a.id)
-            .map(|v| string(&v["meta"]["session"]))
+            .rposition(|r| mine(r, "usage"))
+            .filter(|i| self.prior[*i..].iter().filter(|r| mine(r, "claim")).count() < 2)
+            .map(|i| string(&self.prior[i]["meta"]["session"]))
             .unwrap_or_default();
         let native = if resume { &session } else { "" };
         let digest = hash(prompt.as_bytes());
@@ -266,6 +328,14 @@ impl Run<'_> {
         self.wanted()?;
         Ok(text)
     }
+    /// Read a reply. One that cannot be read stays on record.
+    fn read<T: serde::de::DeserializeOwned>(&self, id: &str, reply: &str) -> Result<T> {
+        let result = structured(reply);
+        if result.is_err() {
+            self.event(id, "output", reply)?;
+        }
+        result
+    }
     fn review(&self, owner: &Account, id: &str, brief: &str, data: &str) -> Result<Verdict> {
         let other = self.team.iter().find(|a| a.id != owner.id).unwrap_or(owner);
         let prompt = format!(
@@ -273,7 +343,7 @@ impl Run<'_> {
             hash(data.as_bytes())
         );
         let result = self.ask("review", other, &prompt, 1, false)?;
-        let verdict: Verdict = structured(&result)?;
+        let verdict: Verdict = self.read("review", &result)?;
         ensure!(
             !verdict.observed.trim().is_empty(),
             "Missing checker observations"
@@ -321,10 +391,11 @@ pub fn execute(
     let id = dir.file_name().unwrap().to_string_lossy().to_string();
     let mut prior = vec![];
     let mut parent = V::Null;
+    let mut pushed = V::Null;
     if !req.parent.is_empty() {
         let old = previous(dir.parent().unwrap(), &req.parent)?;
         parent = serde_json::from_slice(&fs::read(old.join("run.json"))?)?;
-        prior = events(&old);
+        prior = lineage(dir.parent().unwrap(), &req.parent);
         ensure!(
             parent["mode"] == req.mode,
             "Start a new workflow to change mode"
@@ -335,6 +406,7 @@ pub fn execute(
                 receipt["outcome"] == "pushed",
                 "Unknown push outcome. Reconcile with GitHub first."
             );
+            pushed = receipt["sha"].clone();
         }
     }
     let origin = if parent.is_null() {
@@ -406,11 +478,21 @@ pub fn execute(
         let old = previous(dir.parent().unwrap(), &req.parent)?;
         if !old.join("push.json").exists() && old.join("changes.json").exists() {
             changes = serde_json::from_slice(&fs::read(old.join("changes.json"))?)?;
-            verify(&cwd, &changes)?;
+            changes = reviewed(&cwd, &changes)?;
             save(&dir.join("changes.json"), &changes)?;
         }
     }
+    // What GitHub has of this branch, or the commit that it began with.
+    let mut base = string(if pushed.is_null() {
+        &parent["base"]
+    } else {
+        &pushed
+    });
+    if coding && base.is_empty() {
+        base = git(&cwd, &["rev-parse", "HEAD"])?;
+    }
     let mut config = serde_json::to_value(req)?;
+    config["base"] = json!(base);
     config["origin"] = json!(origin);
     config["lead"] = json!(lead.id);
     config["run"] = json!(id);
@@ -434,21 +516,31 @@ pub fn execute(
         .iter()
         .map(|a| format!("{} ({}, {})", a.id, a.label, a.kind))
         .collect::<Vec<_>>();
-    let last: Vec<_> = run
-        .prior
-        .iter()
+    // The newest state of each task, and the first goal with the newest ones.
+    let mut known = BTreeSet::new();
+    let mut last: Vec<_> = (run.prior.iter().rev())
         .filter(|r| r["tag"] == "task" || r["tag"] == "pass")
+        .filter(|r| known.insert((string(&r["id"]), string(&r["tag"]))))
+        .take(24)
         .map(|r| format!("{} {}", r["id"], r["text"]))
         .collect();
+    last.reverse();
+    let mut goals: Vec<_> = (run.prior.iter())
+        .filter(|r| r["tag"] == "user")
+        .map(|r| string(&r["text"]))
+        .collect();
+    if goals.len() > 10 {
+        goals.drain(1..goals.len() - 9);
+    }
     let prompt = format!(
         r#"{RULES}
 You are the sole orchestrator for a {} workflow. Goal: {}
-Available profiles: {roster:?}. Earlier session IDs and evidence: {last:?}.
+Available profiles: {roster:?}. Earlier goals, oldest first: {goals:?}. Earlier session IDs and evidence: {last:?}.
 Route follow-ups by preserving the responsible task ID and account. Respond only with JSON {{"summary":"brief plan","tasks":[{{"id":"ascii-slug","title":"short name","priority":3,"account":"profile ID","instruction":"specific assignment","check":"observable acceptance","needs":[]}}]}}. Use 1-8 tasks, priority 1-3, unique disjoint file ownership, acyclic dependencies. Host supplies independent checks and final integration."#,
         req.mode, req.goal
     );
     let raw = run.ask("lead", lead, &prompt, 1, true)?;
-    let plan: Plan = structured(&raw)?;
+    let plan: Plan = run.read("lead", &raw)?;
     plan.validate()?;
     save(&dir.join("plan.json"), &plan)?;
     run.event("lead", "plan", &plan.summary)?;
@@ -510,79 +602,97 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
                 })
                 .collect::<Vec<_>>()
         });
+        // Finished work of one worker counts also when another one failed.
+        let mut failed = None;
         for ((task, owner, prompt), out) in batch.into_iter().zip(outputs) {
-            let mut raw = out?;
-            for attempt in 1..=2 {
-                let candidate: Product = structured(&raw)?;
-                ensure!(
-                    !candidate.summary.trim().is_empty() && (coding || candidate.edits.is_empty()),
-                    "Invalid worker result"
+            let repair = |defect: &str, old: &str| {
+                let prompt = format!(
+                    "{prompt}\nRepair this observed defect: {defect}\nPrevious proposal: {old}"
                 );
-                let path = dir.join(format!("task-{}-{attempt}.json", task.id));
-                save(&path, &candidate)?;
-                let bytes = fs::read_to_string(&path)?;
-                let digest = hash(bytes.as_bytes());
-                run.event(&task.id, "output", &candidate.summary)?;
-                let verdict = if coding || substantiated(&candidate.evidence) {
-                    run.review(
-                        owner,
-                        &task.id,
-                        &format!(
-                            "Check proposed result before application. {}. {}",
-                            task.instruction, task.check
-                        ),
-                        &bytes,
-                    )?
-                } else {
-                    Verdict {
-                        verdict: "FAIL".into(),
-                        observed: "No acceptance evidence. Every entry needs a criterion, source and observation.".into(),
+                run.event(&task.id, "retry", defect)?;
+                run.ask(&task.id, owner, &prompt, 2, false)
+            };
+            let finish = || -> Result<()> {
+                let mut raw = out?;
+                for attempt in 1..=2 {
+                    let candidate = run.read::<Product>(&task.id, &raw).and_then(|c| {
+                        ensure!(
+                            !c.summary.trim().is_empty() && (coding || c.edits.is_empty()),
+                            "Invalid worker result"
+                        );
+                        Ok(c)
+                    });
+                    let candidate = match candidate {
+                        Err(e) if attempt == 1 => {
+                            raw = repair(&format!("The reply cannot be used. {e}"), &raw)?;
+                            continue;
+                        }
+                        other => other?,
+                    };
+                    let path = dir.join(format!("task-{}-{attempt}.json", task.id));
+                    save(&path, &candidate)?;
+                    let bytes = fs::read_to_string(&path)?;
+                    let digest = hash(bytes.as_bytes());
+                    run.event(&task.id, "output", &candidate.summary)?;
+                    let verdict = if coding || substantiated(&candidate.evidence) {
+                        run.review(
+                            owner,
+                            &task.id,
+                            &format!(
+                                "Check proposed result before application. {}. {}",
+                                task.instruction, task.check
+                            ),
+                            &bytes,
+                        )?
+                    } else {
+                        Verdict {
+                            verdict: "FAIL".into(),
+                            observed: "No acceptance evidence. Every entry needs a criterion, source and observation.".into(),
+                        }
+                    };
+                    if verdict.verdict == "FAIL" && attempt == 1 {
+                        raw = repair(&verdict.observed, &bytes)?;
+                        continue;
                     }
-                };
-                if verdict.verdict == "FAIL" && attempt == 1 {
-                    run.event(&task.id, "retry", &verdict.observed)?;
-                    raw = run.ask(
+                    ensure!(
+                        verdict.verdict == "PASS",
+                        "{} needs review: {}",
+                        task.id,
+                        verdict.observed
+                    );
+                    ensure!(hash(&fs::read(path)?) == digest, "Submitted result changed");
+                    run.wanted()?;
+                    verify(&cwd, &changes)?;
+                    if coding {
+                        let files = proposed(&cwd, &candidate.edits, &owned)?;
+                        owned.extend(digests(&files));
+                        changes.extend(owned.clone());
+                        // The record comes first. A follow-up stages only what it knows, and
+                        // the write can be cut short.
+                        save(&dir.join("changes.json"), &changes)?;
+                        write(&cwd, &files)?;
+                    }
+                    accepted.insert(
+                        task.id.clone(),
+                        json!({"requirement":task.check,"sha256":digest,"evidence":candidate.evidence,"checker_observed":verdict.observed}),
+                    );
+                    run.journal.event(
                         &task.id,
-                        owner,
-                        &format!(
-                            "{prompt}\nRepair this observed defect: {}\nPrevious proposal: {bytes}",
-                            verdict.observed
-                        ),
-                        2,
-                        false,
+                        "pass",
+                        &candidate.summary,
+                        json!({"sha256":digest,"attempt":attempt}),
                     )?;
-                    continue;
+                    done.insert(task.id.clone(), candidate.summary);
+                    break;
                 }
-                ensure!(
-                    verdict.verdict == "PASS",
-                    "{} needs review: {}",
-                    task.id,
-                    verdict.observed
-                );
-                ensure!(hash(&fs::read(path)?) == digest, "Submitted result changed");
-                run.wanted()?;
-                verify(&cwd, &changes)?;
-                if coding {
-                    // Record the files that were written before an error too. A follow-up
-                    // stages only what it knows.
-                    let applied = apply(&cwd, &candidate.edits, &mut owned);
-                    changes.extend(owned.clone());
-                    save(&dir.join("changes.json"), &changes)?;
-                    applied?;
-                }
-                accepted.insert(
-                    task.id.clone(),
-                    json!({"requirement":task.check,"sha256":digest,"evidence":candidate.evidence,"checker_observed":verdict.observed}),
-                );
-                run.journal.event(
-                    &task.id,
-                    "pass",
-                    &candidate.summary,
-                    json!({"sha256":digest,"attempt":attempt}),
-                )?;
-                done.insert(task.id.clone(), candidate.summary);
-                break;
+                Ok(())
+            };
+            if let Err(e) = finish() {
+                failed.get_or_insert(e);
             }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
     }
     let mut tree = String::new();
@@ -626,7 +736,7 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
         settled(&cwd, &tree, false)?;
         if !req.repo.is_empty() {
             ensure!(
-                git(&cwd, &["rev-parse", "HEAD^{tree}"])? != tree,
+                git(&cwd, &["rev-parse", &format!("{base}^{{tree}}")])? != tree,
                 "No edits to publish"
             );
             let sha = publish(&cwd, &branch, &req.repo, &receipt, &dir, stop)?;

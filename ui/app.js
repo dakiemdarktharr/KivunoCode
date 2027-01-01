@@ -235,11 +235,11 @@ function sidebar() {
             : "Ready",
       );
 }
-// During a run the button stops it, or queues a message that has been typed.
+// During a run the button stops it, or queues the first message that has been typed.
 function sender() {
-  const stop = busy && !$("#prompt").value.trim();
+  const stop = busy && (queued || !$("#prompt").value.trim());
   $("#send").innerHTML = ico(stop ? "square" : "arrow-up");
-  $("#send").classList.toggle("stop", stop);
+  $("#send").classList.toggle("stop", !!stop);
   $("#send").title = stop
     ? "Stop workflow"
     : busy
@@ -660,7 +660,7 @@ document.addEventListener("click", (e) => {
       break;
     case "run":
       if (busy) {
-        if ($("#prompt").value.trim()) prepare();
+        if (!queued && $("#prompt").value.trim()) prepare();
         else {
           if (queued) restore(queued.goal);
           queued = null;
@@ -791,13 +791,15 @@ window.receive = (m) => {
         if (!queued) send("refresh", { id: a.id });
       runs = m.history;
       settle();
+      if (events.at(-1)?.tag === "blocked")
+        toast("Workflow paused. Review the orchestrator log.");
       if (!active) {
         // The host refused before the run began. The next try continues the same run.
         active = last;
         restore(pending);
+        toast(`Not started. ${events.at(-1)?.text || ""}`);
+        if (last) send("load", { id: last.run });
       }
-      if (events.at(-1)?.tag === "blocked")
-        toast("Workflow paused. Review the orchestrator log.");
       sidebar();
       lead();
       detail();
@@ -817,6 +819,12 @@ window.receive = (m) => {
       break;
     case "error":
       toast(m.text);
+      if (draft) {
+        // A queued follow-up was refused. Later text goes back below it.
+        $("#prompt").value = draft;
+        draft = "";
+        restore(pending);
+      }
       break;
   }
 };

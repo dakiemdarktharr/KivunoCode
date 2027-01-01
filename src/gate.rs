@@ -55,6 +55,16 @@ impl Lab {
         self.run_in(&self.root(), id, request)
     }
     fn run_in(&self, root: &Path, id: &str, request: V) -> Result<()> {
+        self.watched(root, id, request, &AtomicBool::new(false), Arc::new(|_| {}))
+    }
+    fn watched(
+        &self,
+        root: &Path,
+        id: &str,
+        request: V,
+        stop: &AtomicBool,
+        ui: SendUi,
+    ) -> Result<()> {
         let mut v = json!({"goal":"do work","mode":"code","accounts":["primary","worker"]});
         for (key, value) in request.as_object().unwrap() {
             v[key] = value.clone();
@@ -65,8 +75,8 @@ impl Lab {
             root,
             &serde_json::from_value(v)?,
             &self.team,
-            Journal::new(dir, Arc::new(|_| {})),
-            &AtomicBool::new(false),
+            Journal::new(dir, ui),
+            stop,
         )
     }
     fn event(&self, id: &str, tag: &str) -> V {
@@ -643,6 +653,149 @@ fn refused_follow_up_keeps_the_previous_run() -> Result<()> {
     assert_eq!(files.as_object().unwrap().len(), 2);
     Ok(())
 }
+/// One new file per run.
+fn adds(name: &str) -> String {
+    edits(json!([{"path":name,"find":"","replace":"one\n"}]))
+}
+#[test]
+fn reviewed_manual_changes_can_continue() -> Result<()> {
+    type Change = (&'static str, fn(&Path));
+    let change: [Change; 4] = [
+        ("restored with other line endings", |work| {
+            fs::write(work.join("a.txt"), "manual\n").unwrap();
+            git(work, &["restore", "a.txt"]).unwrap();
+            assert_eq!(fs::read(work.join("a.txt")).unwrap(), b"one\r\n");
+        }),
+        ("corrected and committed", |work| {
+            fs::write(work.join("a.txt"), "better\n").unwrap();
+            git(work, &["commit", "-am", "mine"]).unwrap();
+        }),
+        ("corrected and staged", |work| {
+            fs::write(work.join("a.txt"), "better\n").unwrap();
+            git(work, &["add", "a.txt"]).unwrap();
+        }),
+        ("removed", |work| {
+            git(work, &["rm", "-f", "a.txt"]).unwrap();
+        }),
+    ];
+    for (name, change) in change {
+        let lab = Lab::new(&[]);
+        git(&lab.root(), &["config", "core.autocrlf", "true"])?;
+        lab.run("1", json!({"suite":"diff","goal":adds("a.txt")}))?;
+        let work = lab.base().join("1/work");
+        change(&work);
+        let before = fs::read(work.join("a.txt")).ok();
+        let next = json!({"suite":"diff","parent":"1","goal":adds("b.txt")});
+        lab.run("2", next).with_context(|| name)?;
+        assert_eq!(fs::read(work.join("a.txt")).ok(), before, "{name}");
+    }
+    let lab = Lab::new(&[]);
+    lab.run("1", json!({"suite":"diff","goal":adds("a.txt")}))?;
+    fs::remove_file(lab.base().join("1/work/a.txt"))?;
+    let next = json!({"suite":"diff","parent":"1","goal":adds("b.txt")});
+    let error = lab.run("2", next).unwrap_err().to_string();
+    assert!(error.contains("a.txt"), "{error}");
+    Ok(())
+}
+#[test]
+fn context_outlives_a_failed_follow_up() -> Result<()> {
+    let lab = Lab::new(&[]);
+    lab.run("1", json!({"suite":"diff","goal":"do work"}))?;
+    let next = |goal: &str, parent: &str| json!({"suite":"diff","goal":goal,"parent":parent});
+    lab.run("2", next("broken plan", "1")).unwrap_err();
+    // The fixture checks the session and the profile of each task.
+    lab.run("3", next("follow up", "2"))?;
+    // A session that failed twice in a row may be gone. A fresh one can continue.
+    lab.run("4", next("broken plan", "3")).unwrap_err();
+    lab.run("5", next("broken plan", "4")).unwrap_err();
+    let error = lab.run("6", next("follow up", "5")).unwrap_err();
+    assert_eq!(error.to_string(), "missing native resume");
+    Ok(())
+}
+#[test]
+fn first_goal_outlives_a_failed_plan() -> Result<()> {
+    let lab = Lab::new(&[]);
+    lab.run(
+        "1",
+        json!({"suite":"diff","goal":"broken plan for invoices"}),
+    )
+    .unwrap_err();
+    lab.run("2", json!({"suite":"diff","goal":"recall","parent":"1"}))
+}
+#[test]
+fn finished_work_outlives_a_failed_neighbor() {
+    let lab = Lab::new(&[]);
+    let error = lab.run("1", json!({"suite":"diff","goal":"broken edit"}));
+    assert_eq!(error.unwrap_err().to_string(), "provider error");
+    assert_eq!(lab.event("1", "pass")["id"], "audit");
+    assert!(lab.base().join("1/task-audit-1.json").exists());
+}
+#[test]
+fn replies_with_prose_are_read() -> Result<()> {
+    let lab = Lab::new(&[]);
+    lab.run("1", json!({"suite":"diff","goal":"with prose"}))?;
+    // An unreadable reply gets the one repair and stays on record.
+    let lab = Lab::new(&[]);
+    lab.run("1", json!({"suite":"diff","goal":"garbled edit"}))?;
+    let rows = events(&lab.base().join("1"));
+    let kept = |e: &&V| string(&e["text"]).contains("I could not finish {");
+    assert!(rows.iter().any(|e| kept(&e)));
+    Ok(())
+}
+#[test]
+fn stop_before_a_push_is_a_plain_stop() -> Result<()> {
+    let lab = Lab::new(&[("test_a.py", &case(PASS))]);
+    let stop = Arc::new(AtomicBool::new(false));
+    let late = stop.clone();
+    let ui: SendUi = Arc::new(move |v| {
+        if v["data"]["id"] == "review" && string(&v["data"]["text"]).starts_with("integration") {
+            let late = late.clone();
+            thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(30));
+                late.store(true, Ordering::SeqCst);
+            });
+        }
+    });
+    let request = json!({"suite":"python","repo":"org/repo","goal":adds("a.txt")});
+    let error = lab.watched(&lab.root(), "1", request, &stop, ui);
+    let error = format!("{:#}", error.unwrap_err());
+    assert!(error.contains("Stopped"), "{error}");
+    assert!(!lab.base().join("1/push.json").exists(), "{error}");
+    lab.run(
+        "2",
+        json!({"suite":"diff","parent":"1","goal":adds("b.txt")}),
+    )
+}
+#[test]
+fn a_committed_result_can_be_pushed() -> Result<()> {
+    let lab = Lab::new(&[("test_a.py", &case(PASS))]);
+    lab.run("1", json!({"suite":"python","goal":adds("a.txt")}))?;
+    let work = lab.base().join("1/work");
+    git(&work, &["commit", "-m", "mine"])?;
+    let next = json!({"suite":"python","repo":"org/repo","parent":"1","goal":"<edits>[]</edits>"});
+    let error = lab.run("2", next).unwrap_err().to_string();
+    assert!(error.contains("git push failed"), "{error}");
+    let receipt: V = serde_json::from_slice(&fs::read(lab.base().join("2/push.json"))?)?;
+    assert_eq!(receipt["sha"], git(&work, &["rev-parse", "HEAD"])?);
+    Ok(())
+}
+#[test]
+fn a_live_run_is_shown_as_running() -> Result<()> {
+    let lab = Lab::new(&[]);
+    let (base, seen) = (lab.base(), Arc::new(Mutex::new(vec![])));
+    let list = seen.clone();
+    let ui: SendUi = Arc::new(move |v| {
+        if v["data"]["tag"] == "claim" {
+            list.lock()
+                .unwrap()
+                .push(string(&history(&base)[0]["state"]));
+        }
+    });
+    let request = json!({"suite":"diff","goal":"do work"});
+    lab.watched(&lab.root(), "1", request, &AtomicBool::new(false), ui)?;
+    assert_eq!(seen.lock().unwrap()[0], "running");
+    Ok(())
+}
 #[test]
 fn partly_applied_edits_can_continue() -> Result<()> {
     let lab = Lab::new(&[("taken", "a file\n")]);
@@ -657,6 +810,9 @@ fn partly_applied_edits_can_continue() -> Result<()> {
     let first = json!({"suite":"diff","goal":make(&["a.txt", "taken/b.txt"])});
     lab.run("1", first).unwrap_err();
     assert!(lab.base().join("1/work/a.txt").exists());
+    // The record comes before the files, so an interrupted write leaves none unknown.
+    let known = fs::read_to_string(lab.base().join("1/changes.json"))?;
+    assert!(known.contains("taken/b.txt"), "{known}");
     lab.run(
         "2",
         json!({"suite":"diff","parent":"1","goal":make(&["c.txt"])}),

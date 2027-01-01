@@ -302,3 +302,37 @@ test("a new event adds one record", () => {
   p.event("two", "command");
   assert.match(p.$("#log").innerHTML, /two \/ /);
 });
+test("a refused follow-up shows the run it belongs to", () => {
+  const p = page();
+  p.receive({ type: "load", run, events: [] });
+  p.receive({ type: "running" });
+  p.receive({
+    type: "event",
+    data: { at: 1, id: "host", tag: "blocked", text: "A at limit", meta: null },
+  });
+  p.sent.length = 0;
+  p.receive({ type: "idle", history: [] });
+  assert.equal(p.sent.find((m) => m.op === "load")?.id, "1");
+  assert.match(p.$("#toast").textContent, /A at limit/);
+});
+test("a run with a queued follow-up can be stopped while typing", () => {
+  const p = page();
+  p.queue();
+  p.$("#prompt").value = "a later idea";
+  p.$("#prompt").oninput();
+  assert.equal(p.$("#send").title, "Stop workflow");
+  p.click("run");
+  assert.deepEqual(p.sent, [{ op: "stop" }]);
+  assert.equal(p.$("#prompt").value, "next goal\n\na later idea");
+});
+test("text typed later returns when the host refuses the follow-up", () => {
+  const p = page();
+  p.queue();
+  p.$("#prompt").value = "a later idea";
+  p.event("lead", "complete", {});
+  p.receive({ type: "idle", history: [] });
+  p.receive({ type: "error", text: "Wait for connection checks" });
+  assert.equal(p.$("#prompt").value, "next goal\n\na later idea");
+  p.receive({ type: "running" });
+  assert.equal(p.$("#prompt").value, "");
+});

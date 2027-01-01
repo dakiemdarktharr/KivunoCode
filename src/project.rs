@@ -7,7 +7,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -165,23 +165,43 @@ pub fn safe_path(root: &Path, name: &str) -> Result<PathBuf> {
 }
 /// The spelling of `name` on disk. Windows opens a file under any letter case, while Git and
 /// the record of changes know one.
-fn spelled(root: &Path, name: &str) -> String {
-    let mut current = root.to_path_buf();
-    let parts = name.split('/').map(|s| {
-        current.push(s);
-        let real = current.canonicalize().ok();
-        real.and_then(|p| Some(p.file_name()?.to_str()?.to_owned()))
-            .unwrap_or_else(|| s.into())
-    });
-    parts.collect::<Vec<_>>().join("/")
+fn spelled(root: &Path, name: &str, new: &Edited) -> String {
+    let mut out = String::new();
+    for s in name.split('/') {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        let start = out.len();
+        out.push_str(s);
+        let real = root.join(&out).canonicalize().ok();
+        if let Some(real) = real.and_then(|p| Some(p.file_name()?.to_str()?.to_owned())) {
+            out.replace_range(start.., &real);
+        } else if let Some(folder) = new.keys().find_map(|k| {
+            let (folder, _) = k.split_at_checked(out.len())?;
+            (k[out.len()..].starts_with('/') && folder.to_lowercase() == out.to_lowercase())
+                .then(|| folder.to_owned())
+        }) {
+            // Another file of this proposal creates the folder.
+            out = folder;
+        }
+    }
+    out
 }
 pub type Changes = BTreeMap<String, String>;
-pub fn apply(root: &Path, edits: &[Edit], seen: &mut Changes) -> Result<()> {
+/// New content by file name.
+pub type Edited = BTreeMap<String, String>;
+pub fn digests(files: &Edited) -> Changes {
+    let list = files.iter();
+    list.map(|(name, text)| (name.clone(), hash(text.as_bytes())))
+        .collect()
+}
+/// The files that `edits` produce. Nothing is written yet.
+pub fn proposed(root: &Path, edits: &[Edit], seen: &Changes) -> Result<Edited> {
     ensure!(edits.len() <= 40, "Too many edits");
-    let mut staged = BTreeMap::<String, String>::new();
+    let mut staged = Edited::new();
     for e in edits {
         let file = safe_path(root, &e.path)?;
-        let path = spelled(root, &e.path);
+        let path = spelled(root, &e.path, &staged);
         ensure!(
             !e.replace.trim().is_empty() && e.replace != e.find,
             "Empty, destructive or unchanged edit"
@@ -234,10 +254,11 @@ pub fn apply(root: &Path, edits: &[Edit], seen: &mut Changes) -> Result<()> {
         let names = text(&check[1..], out)?;
         bail!("Git ignores {names}, so it cannot be part of the result");
     }
-    for (name, content) in staged {
-        // A folder can be new since the first check.
-        let name = spelled(root, &name);
-        let file = safe_path(root, &name)?;
+    Ok(staged)
+}
+pub fn write(root: &Path, files: &Edited) -> Result<()> {
+    for (name, content) in files {
+        let file = safe_path(root, name)?;
         fs::create_dir_all(file.parent().unwrap())?;
         let mut tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
         use std::io::Write;
@@ -247,18 +268,43 @@ pub fn apply(root: &Path, edits: &[Edit], seen: &mut Changes) -> Result<()> {
                 .set_permissions(file.metadata()?.permissions())?;
         }
         tmp.persist(file)?;
-        seen.insert(name, hash(content.as_bytes()));
     }
     Ok(())
 }
+#[cfg(test)]
+pub fn apply(root: &Path, edits: &[Edit], seen: &mut Changes) -> Result<()> {
+    let files = proposed(root, edits, seen)?;
+    seen.extend(digests(&files));
+    write(root, &files)
+}
 pub fn verify(root: &Path, seen: &Changes) -> Result<()> {
     for (name, digest) in seen {
-        ensure!(
-            &hash(&fs::read(safe_path(root, name)?)?) == digest,
-            "Stale evidence for {name}"
-        );
+        let data = fs::read(safe_path(root, name)?);
+        let data = data.with_context(|| format!("Cannot read {name}"))?;
+        ensure!(&hash(&data) == digest, "Stale evidence for {name}");
     }
     Ok(())
+}
+/// The changes of an earlier run as they are now. A file that differs from its record was
+/// reviewed when it matches the Git index, also if it was removed there.
+pub fn reviewed(root: &Path, seen: &Changes) -> Result<Changes> {
+    let mut out = Changes::new();
+    for (name, digest) in seen {
+        let name = spelled(root, name, &Edited::new());
+        let found = fs::read(safe_path(root, &name)?).ok().map(|d| hash(&d));
+        if found.as_ref() != Some(digest) {
+            let indexed = !git(root, &["ls-files", "--", &name])?.is_empty();
+            if !indexed && found.is_none() {
+                continue;
+            }
+            ensure!(
+                indexed && git(root, &["diff", "--name-only", "--", &name])?.is_empty(),
+                "Stale evidence for {name}. Restore the file, or stage your version with Git"
+            );
+        }
+        out.insert(name, found.unwrap_or_default());
+    }
+    Ok(out)
 }
 /// `git diff --check` on the staged tree. Edits keep the line endings of a file, so a CRLF
 /// ending is not trailing whitespace.
@@ -283,7 +329,10 @@ pub fn stage(root: &Path, seen: &Changes) -> Result<String> {
     let prefix = git(root, &["rev-parse", "--show-prefix"])?;
     let files = names.split_terminator('\0').collect::<BTreeSet<_>>();
     let edited: BTreeSet<_> = seen.keys().map(|s| format!("{prefix}{s}")).collect();
-    let mut same = files.iter().all(|f| edited.contains(*f));
+    if let Some(other) = files.iter().find(|f| !edited.contains(**f)) {
+        bail!("Staged paths differ from worker outputs: {other}");
+    }
+    let mut same = true;
     for name in edited.iter().filter(|n| !files.contains(n.as_str())) {
         // An edit that restores the committed text leaves nothing to stage.
         same &= git(root, &["rev-parse", "--verify", &format!(":{name}")]).ok()
@@ -339,6 +388,10 @@ pub fn publish(
     let tree = git(root, &["write-tree"])?;
     receipt.qualify(&tree)?;
     settled(root, &tree, false)?;
+    let wanted = || {
+        ensure!(!stop.load(Ordering::Relaxed), "Stopped. Nothing was pushed");
+        Ok(())
+    };
     ensure!(
         !repo.is_empty() && github(root).as_deref() == Some(repo),
         "GitHub origin changed"
@@ -347,7 +400,11 @@ pub fn publish(
         git(root, &["branch", "--show-current"])? == branch && branch.starts_with("kivuno/"),
         "Branch changed"
     );
-    git(root, &["commit", "-m", "Kivuno_Code verified workflow"])?;
+    wanted()?;
+    // The user, or a run that stopped here, can have committed this tree.
+    if git(root, &["rev-parse", "HEAD^{tree}"])? != tree {
+        git(root, &["commit", "-m", "Kivuno_Code verified workflow"])?;
+    }
     let sha = git(root, &["rev-parse", "HEAD"])?;
     ensure!(
         git(root, &["rev-parse", "HEAD^{tree}"])? == tree,
@@ -355,6 +412,8 @@ pub fn publish(
     );
     let receipt = dir.join("push.json");
     ensure!(!receipt.exists(), "Prior push needs reconciliation");
+    // From here on the outcome is unknown until the push has ended.
+    wanted()?;
     save(
         &receipt,
         &serde_json::json!({"repo":repo,"sha":sha,"branch":branch,"outcome":"unknown"}),
@@ -552,7 +611,7 @@ mod tests {
         stage(d, &seen).unwrap();
         assert_eq!(
             seen.keys().collect::<Vec<_>>(),
-            ["README.md", "docs/New/b.md", "docs/New/c.md", "docs/a.md"]
+            ["README.md", "docs/a.md", "docs/new/b.md", "docs/new/c.md"]
         );
         // A follow-up replaces the entry of the same file.
         let mut owned = Changes::new();

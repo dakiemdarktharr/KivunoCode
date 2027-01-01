@@ -67,7 +67,7 @@ Profiles, CLI state, working copies and plaintext run records live in `%LOCALAPP
 
 The account tab shows tokens for the selected run, live turns in the current window and the limits that the CLI reports. Missing quota data is shown as unavailable. The installed skills and plugins inventory is informational. Restricted worker turns may not use those capabilities.
 
-The current version restores records and starts a new turn using saved provider session IDs where available. It does not keep shell processes alive after exit. An interrupted run needs review before continuing. If a push outcome is unknown, inspect the commit on GitHub and start a new workflow after reconciliation. Do not replay it blindly.
+The current version restores records and starts a new turn using saved provider session IDs where available. It does not keep shell processes alive after exit. An interrupted run needs review before continuing. If you correct a file that an agent changed, stage or commit your version in the worktree. A follow-up is refused while such a file differs from both its record and the Git index. If a push outcome is unknown, inspect the commit on GitHub and start a new workflow after reconciliation. Do not replay it blindly.
 
 ## Development
 

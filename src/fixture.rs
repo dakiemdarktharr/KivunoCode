@@ -4,6 +4,15 @@ pub fn reply(a: &Account, prompt: &str, resume: &str) -> Result<Answer> {
     if prompt.contains("take two seconds") {
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
+    let goal = |s: &str| prompt.contains(&format!("Goal: {s}"));
+    let planner = prompt.contains("sole orchestrator");
+    ensure!(!(planner && goal("broken plan")), "provider error");
+    ensure!(
+        !planner || !goal("recall") || prompt.contains("invoices"),
+        "earlier goal lost"
+    );
+    let creates = prompt.contains("Assignment: create") && !prompt.contains("Repair this");
+    ensure!(!(creates && goal("broken edit")), "provider error");
     // A goal can carry the exact edits of a single scripted task.
     let script = prompt
         .split_once("<edits>")
@@ -60,8 +69,15 @@ pub fn reply(a: &Account, prompt: &str, resume: &str) -> Result<Answer> {
         }
         json!({"summary":"other result"})
     };
+    let text = if creates && goal("garbled edit") {
+        "I could not finish {".into()
+    } else if goal("with prose") {
+        format!("I read `fn main() {{` first.\n{value}\nThat is all {{}}.")
+    } else {
+        value.to_string()
+    };
     Ok(Answer {
-        text: value.to_string(),
+        text,
         model: "fixture".into(),
         input: 5,
         output: 3,
@@ -135,6 +151,26 @@ fn fork_check_repair_join_resume() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn an_old_limit_does_not_refuse_a_start() {
+    let account = |id: &str, online, used| Account {
+        id: id.into(),
+        online,
+        limits: json!({"primary":{"usedPercent":used}}),
+        ..Default::default()
+    };
+    let list = [account("full", true, 100), account("offline", false, 0)];
+    let pick = |id: &str| {
+        let req = Request {
+            accounts: vec![id.into()],
+            ..Default::default()
+        };
+        selected(&list, &req).map(|l| l.len()).ok()
+    };
+    assert_eq!(pick("full"), Some(1));
+    assert_eq!(pick("offline"), None);
+    assert_eq!(pick("unknown"), None);
+}
 #[test]
 fn limits_and_profile_isolation() -> Result<()> {
     let tmp = tempfile::tempdir()?;
