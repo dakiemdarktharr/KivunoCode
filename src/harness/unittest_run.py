@@ -20,7 +20,8 @@ class Outcomes(unittest.TextTestResult):
         self.active = None
         self.seen = {}
         self.repeated = []
-        self.skipped_groups = []
+        self.skipped_groups = set()
+        self.finished = Counter()
 
     def startTest(self, test):
         super().startTest(test)
@@ -60,7 +61,7 @@ class Outcomes(unittest.TextTestResult):
             self.note(test, "skipped")
         else:
             # `setUpClass (module.Class)` or `setUpModule (module)` stands for its tests.
-            self.skipped_groups.append(test.id().partition("(")[2].rstrip(")") + ".")
+            self.skipped_groups.add(test.id())
 
     def addExpectedFailure(self, test, err):
         super().addExpectedFailure(test, err)
@@ -77,16 +78,24 @@ class Outcomes(unittest.TextTestResult):
 
     def stopTest(self, test):
         super().stopTest(test)
-        self.record(test.id(), self.current or "error")
+        case = identity(test)
+        self.finished[case] += 1
+        self.record(case[0], self.current or "error")
         self.active = None
 
 
-def ids(suite):
+def identity(test):
+    # A public ID may be arbitrary or shared across classes.
+    cls = type(test)
+    return test.id(), cls.__module__, cls.__qualname__
+
+
+def cases(suite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):
-            yield from ids(item)
+            yield from cases(item)
         else:
-            yield item.id()
+            yield identity(item)
 
 
 class Runner(unittest.TextTestRunner):
@@ -94,14 +103,14 @@ class Runner(unittest.TextTestRunner):
     discovered = []
 
     def run(self, test):
-        Runner.discovered = list(ids(test))
+        discovered = list(cases(test))
+        Runner.discovered = [key for key, _, _ in discovered]
         result = super().run(test)
-        missing = Counter(Runner.discovered)
-        missing.subtract(result.seen.keys())
-        missing.subtract(key for key, _ in result.repeated)
+        missing = Counter(discovered) - result.finished
         result.unfinished = []
-        for key in missing.elements():
-            if key.startswith(tuple(result.skipped_groups)):
+        for key, module, cls in missing.elements():
+            if (f"setUpModule ({module})" in result.skipped_groups or
+                    f"setUpClass ({module}.{cls})" in result.skipped_groups):
                 result.record(key, "skipped")
             else:
                 result.unfinished.append(key)

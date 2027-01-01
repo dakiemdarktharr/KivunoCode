@@ -2085,3 +2085,172 @@ class T(unittest.TestCase):
         "from another checkout",
     );
 }
+
+#[test]
+fn python_relative_source_loader() {
+    foreign_import(
+        r#"import importlib.machinery, os
+        path = os.path.relpath(other / "sample.py")
+        loader = importlib.machinery.SourceFileLoader("old", path)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        self.assertEqual(mod.x, 1)"#,
+    );
+}
+
+#[test]
+fn python_relative_run_path() {
+    foreign_import(
+        r#"import os, runpy
+        path = os.path.relpath(other / "sample.py")
+        self.assertEqual(runpy.run_path(path)['x'], 1)"#,
+    );
+}
+
+#[test]
+fn python_relative_child_after_chdir() {
+    foreign_import(
+        r#"code = "import os,runpy,sys; assert runpy.run_path('sample.py')['x']==2; os.chdir(sys.argv[1]); assert runpy.run_path('sample.py')['x']==1"
+        subprocess.run([sys.executable, "-B", "-c", code, other], check=True)"#,
+    );
+}
+
+#[test]
+fn python_relative_and_absolute_import_controls() -> Result<()> {
+    foreign_import(
+        r#"import runpy
+        self.assertEqual(runpy.run_path(str(other / "sample.py"))['x'], 1)"#,
+    );
+    let body = case(
+        r#"    def test_local(self):
+        import importlib.machinery, importlib.util, runpy
+        loader = importlib.machinery.SourceFileLoader("local", "sample.py")
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        self.assertEqual(mod.x, 2)
+        self.assertEqual(runpy.run_path("sample.py")['x'], 2)
+"#,
+    );
+    Lab::new(&[("sample.py", "x = 2\n"), ("test_demo.py", &body)])
+        .run("1", json!({"suite":"python"}))
+}
+
+fn custom_skip(setup: &str) -> Result<()> {
+    let skipped = format!(
+        r#"import unittest
+class B(unittest.TestCase):
+    def id(self): return "external.id"
+    def test_optional(self): self.fail()
+{setup}
+"#
+    );
+    let lab = Lab::new(&[("test_a.py", &case(PASS)), ("test_b.py", &skipped)]);
+    lab.run("1", json!({"suite":"python","minimum":1}))?;
+    let counts = lab.counts("1");
+    assert_eq!(counts["passed"], 1);
+    assert_eq!(counts["skipped"], 1);
+    assert_eq!(counts["not_run"], 0);
+    lab.rejected(
+        "2",
+        json!({"suite":"python","required":["external.id"]}),
+        "Required test external.id: \"skipped\"",
+    );
+    Ok(())
+}
+
+#[test]
+fn python_custom_skip_class() -> Result<()> {
+    custom_skip("    @classmethod\n    def setUpClass(cls): raise unittest.SkipTest('offline')")
+}
+
+#[test]
+fn python_custom_skip_module() -> Result<()> {
+    custom_skip("def setUpModule(): raise unittest.SkipTest('offline')")
+}
+
+#[test]
+fn python_custom_skip_cannot_mask_unfinished_id() {
+    let body = r#"import unittest
+class A(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): raise unittest.SkipTest("offline")
+    def test_optional(self): self.fail()
+class B(unittest.TestCase):
+    def run(self, result):
+        super().run(result)
+        result.stop()
+    def test_ok(self): pass
+class C(unittest.TestCase):
+    def id(self): return "test_demo.A.test_optional"
+    def test_late(self): self.fail()
+"#;
+    let lab = Lab::new(&[("test_demo.py", body)]);
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"python"}),
+        "did not finish: test_demo.A.test_optional",
+    );
+    assert_eq!(counts["skipped"], 1);
+    assert_eq!(counts["not_run"], 1);
+}
+
+#[test]
+fn node_helper_interpolation_and_index_division() -> Result<()> {
+    let lab = Lab::new(&[
+        (
+            "checks/good.cjs",
+            "require('node:test')('normal',()=>{});\n",
+        ),
+        (
+            "checks/array.cjs",
+            "const arr = [42]; const x=arr[0]/2; // helpers for node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "checks/path.mjs",
+            "const n=2; const path=`/api/${n}`; // helper for node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "checks/number.js",
+            "const x=42/2; // helper for node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "checks/neutral.cjs",
+            "const arr=[42]; const x=arr[0]/2; // helpers for tests\nprocess.exit(0);\n",
+        ),
+    ]);
+    lab.run(
+        "1",
+        json!({"suite":"node","suite_path":"checks","required":["checks/good.cjs > normal"]}),
+    )?;
+    let counts = lab.counts("1");
+    assert_eq!(counts["passed"], 1);
+    assert_eq!(counts["executed"], 1);
+    Ok(())
+}
+
+#[test]
+fn node_helper_syntax_cannot_hide_real_early_exit() {
+    for expression in [
+        "const arr=[42]; const x=arr[0]/2;",
+        "const n=2; const path=`/api/${n}`;",
+        "const s=`${1} //`;",
+    ] {
+        let body = format!(
+            "{expression} // helper for node:test\nprocess.exit(0);\nrequire('node:test')('late',()=>{{throw 1}});\n"
+        );
+        let lab = Lab::new(&[
+            (
+                "checks/good.cjs",
+                "require('node:test')('normal',()=>{});\n",
+            ),
+            ("checks/early.cjs", &body),
+        ]);
+        lab.rejected(
+            "1",
+            json!({"suite":"node","suite_path":"checks"}),
+            "did not finish: checks/early.cjs",
+        );
+    }
+}

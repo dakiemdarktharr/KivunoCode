@@ -107,7 +107,12 @@ def watch(top, others, marker):
         if event != "exec":
             return
         file = args[0].co_filename
-        if not os.path.isabs(file) or file in seen:
+        if not file or (file.startswith("<") and file.endswith(">")):
+            return
+        # SourceFileLoader and runpy can retain a relative filename. Resolve
+        # it here, before the caller changes directory or unloads the module.
+        file = os.path.abspath(file)
+        if file in seen:
             return
         seen.add(file)
         name = project_path(file, top, others)
