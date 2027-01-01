@@ -81,29 +81,68 @@ class Runner(unittest.TextTestRunner):
         return result
 
 
-def strays(top, others):
-    """Project files that were imported from another checkout than the one under test.
+def real(path):
+    return os.path.normcase(os.path.realpath(path))
 
-    `pip install -e` puts the original checkout on the import path.
+
+def counterpart(path, top, others):
+    """The name in the tested tree `top` of a path in another checkout, if it exists there."""
+    path = real(path)
+    if path == real(top) or path.startswith(real(top) + os.sep):
+        return None
+    for other in map(real, others):
+        name = os.path.relpath(path, other) if (path + os.sep).startswith(other + os.sep) else None
+        # A virtual environment in the original checkout has no counterpart.
+        if name and os.path.exists(os.path.join(top, name)):
+            return name
+    return None
+
+
+def redirect(top, others):
+    """Import project code from the tested tree, also in the processes that tests start.
+
+    `pip install -e` puts the original checkout on the import path of every process.
     """
-    real = lambda p: os.path.normcase(os.path.realpath(p))
-    top = real(top)
+    found = []
+    for i, path in enumerate(sys.path):
+        name = path and counterpart(path, top, others)
+        if name:
+            sys.path[i] = os.path.normpath(os.path.join(top, name))
+            found.append(sys.path[i])
+    # Setuptools can map packages to folders in place of a path entry.
+    for name, module in list(sys.modules.items()):
+        folders = getattr(module, "MAPPING", None) if name.startswith("__editable__") else None
+        for package, folder in (folders or {}).items():
+            name = counterpart(folder, top, others)
+            if name and os.path.basename(folder) == package:
+                found.append(os.path.dirname(os.path.normpath(os.path.join(top, name))))
+                sys.path.append(found[-1])
+    if found:
+        inherited = []
+        for path in filter(None, os.environ.get("PYTHONPATH", "").split(os.pathsep)):
+            name = counterpart(path, top, others)
+            inherited.append(os.path.normpath(os.path.join(top, name)) if name else path)
+        os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(inherited + found))
+
+
+def strays(top, others):
+    """Project files that were imported from another checkout than the one under test."""
     for module in list(sys.modules.values()):
         file = getattr(module, "__file__", None)
-        if not isinstance(file, str) or real(file).startswith(top + os.sep):
-            continue
-        for other in map(real, others):
-            path = real(file).removeprefix(other + os.sep)
-            # A virtual environment in the original checkout has no counterpart.
-            if path != real(file) and os.path.exists(os.path.join(top, path)):
-                yield path.replace(os.sep, "/")
+        name = counterpart(file, top, others) if isinstance(file, str) else None
+        if name:
+            yield name.replace(os.sep, "/")
 
 
 def main():
     spec = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    # The host reads the log as UTF-8. Child processes keep the system encoding.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     here = os.path.dirname(os.path.abspath(__file__))
     # `python -m unittest` puts the working directory first, not this script's folder.
     sys.path[:] = [os.getcwd()] + [p for p in sys.path if os.path.abspath(p) != here]
+    redirect(spec["top"], spec["others"])
     done = unittest.main(
         module=None,
         argv=["python -m unittest", "discover", "-s", spec["path"], "-v"],

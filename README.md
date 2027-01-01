@@ -48,14 +48,18 @@ A run is stopped, and nothing is pushed, when any of these apply.
 - A required test is missing, skipped or an expected failure.
 - The interpreter is unavailable or left no structured result.
 - The staged changes have a whitespace error or a conflict marker.
-- A Python test imported a project file from another checkout, as after `pip install -e`.
-- The staged tree or a tracked file changed, or an untracked file was present before the tests.
+- A Python test imported a project file from another checkout. After `pip install -e`, imports are directed to the tested tree.
+- The command, with any build, took more than 30 minutes.
+- The staged tree or a tracked file changed, or an untracked file was present before the tests. Untracked files that the tests leave are moved to the run folder.
+- Git was told to skip a file or to assume that it is unchanged, so the tree does not show what was tested.
 
 | Suite | Folder | Test ID |
 | --- | --- | --- |
 | Python | Passed to `unittest discover -s`. The project root does not reach nested folders without packages. | `test_module.TestClass.test_name` |
 | Node | Runs every `.js`, `.cjs` and `.mjs` file below it. The project root runs only the names that `node --test` finds itself, such as `test/` and `*.test.js`. A file without a `test()` call does not count as a pass. | `tests/math.js > group > name` |
-| Cargo | Holds `Cargo.toml`. Doctests must pass but are not counted. A custom harness gives no structured result. | `crate_or_test_target::module::name` |
+| Cargo | Holds `Cargo.toml`. Doctests must pass but are not counted. A custom harness must pass but is not counted. The project root runs the packages that plain `cargo test` selects, which can leave out workspace members. | `crate_or_test_target::module::name` |
+
+A worktree holds committed files only. Ignored dependencies such as `node_modules` and the content of submodules are missing. Open the worktree in a terminal pane, install them there and send a follow-up. Name the tests that cover a change as required, because a suite can pass without reaching the changed code.
 
 A Research run has no unit test requirement. Each task must cite a criterion, a source and an observation, which a checker session then reviews. The receipt is labelled as acceptance evidence and cannot authorize a push. Test code runs with your permissions, so this protects against empty or misreported suites and not against hostile code that rewrites its own runner.
 

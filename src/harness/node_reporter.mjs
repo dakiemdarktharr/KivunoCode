@@ -11,8 +11,14 @@ export default async function* report(events) {
   const outcomes = new Map();
   const empty = [];
   const stack = [];
-  const name = (file) =>
-    path.relative(process.cwd(), file).replaceAll("\\", "/");
+  const cwd = process.cwd();
+  const real = fs.realpathSync.native(cwd);
+  const name = (file) => {
+    // Node reports real paths, and the run folder can be reached through a junction.
+    const within = path.relative(real, file);
+    const inside = !within.startsWith("..") && !path.isAbsolute(within);
+    return (inside ? within : path.relative(cwd, file)).replaceAll("\\", "/");
+  };
   const note = (id, outcome) => {
     const old = outcomes.get(id) ?? outcome;
     outcomes.set(
@@ -33,7 +39,10 @@ export default async function* report(events) {
     const wrapper =
       data.nesting === 0 &&
       data.file &&
-      path.resolve(data.name) === path.resolve(data.file);
+      // A test can have the name of its file, but not at the start of it.
+      (data.line ?? 1) === 1 &&
+      (data.column ?? 1) === 1 &&
+      name(path.resolve(data.name)) === file;
     const failure = data.details?.error?.failureType;
     let outcome =
       type === "test:fail"
@@ -43,6 +52,12 @@ export default async function* report(events) {
         : "passed";
     if (data.skip !== undefined && data.skip !== false) outcome = "skipped";
     else if (data.todo !== undefined && data.todo !== false)
+      outcome = "expected_failure";
+    else if (
+      outcome === "passed" &&
+      data.expectFailure !== undefined &&
+      data.expectFailure !== false
+    )
       outcome = "expected_failure";
     else if (wrapper) {
       // Node reports a file without any test() call as one passing test.

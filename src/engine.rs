@@ -700,7 +700,7 @@ Return JSON only {{"summary":"complete result and supporting evidence","edits":[
         run.active()?;
         verify(&cwd, &changes)?;
         tree = stage(&cwd, &changes)?;
-        run.event("host", "command", &suite.command())?;
+        run.event("host", "command", &suite.command(&cwd))?;
         check(&cwd, &suite, &tree, stop, &dir)?
     } else {
         Receipt::accepted(accepted)

@@ -373,6 +373,197 @@ class T(unittest.TestCase):
         "from another checkout",
     );
 }
+/// Run each correct project and name the ones that are refused.
+fn accepted(cases: Vec<(&str, Lab, V)>) {
+    let mut refused = vec![];
+    for (name, lab, request) in cases {
+        if let Err(e) = lab.run("1", request) {
+            refused.push(format!("{name}: {e}"));
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n\n"));
+}
+#[test]
+fn cargo_project_settings() {
+    let manifest = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let harness = format!("{manifest}[[test]]\nname = \"own\"\nharness = false\n");
+    let lock = "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n";
+    let unit = "#[test]\nfn unit() {}\n";
+    let args = "/// ```\n/// assert_eq!(std::env::args().count(), 1);\n/// ```\npub fn a() {}\n#[test]\nfn unit() {}\n";
+    let own = "fn main() { assert_eq!(std::env::args().count(), 1); }\n";
+    let host = command("rustc").arg("-vV").output().unwrap().stdout;
+    let host = String::from_utf8(host).unwrap();
+    let host = host.lines().find_map(|l| l.strip_prefix("host: ")).unwrap();
+    let runner = format!("[target.{host}]\nrunner = 'cmd /c call'\n");
+    let shared = tempfile::tempdir().unwrap();
+    let elsewhere = shared.path().join("build");
+    let build = format!("[build]\nbuild-dir = {}\n", json!(elsewhere));
+    let lab = |manifest: &str, code: &str, more: &[(&str, &str)]| {
+        let mut files = vec![("Cargo.toml", manifest), ("src/lib.rs", code)];
+        files.extend(more);
+        Lab::new(&files)
+    };
+    let request = json!({"suite":"cargo","required":["sample::unit"]});
+    let locked = ("Cargo.lock", lock);
+    accepted(vec![
+        (
+            "runner",
+            lab(manifest, unit, &[locked, (".cargo/config.toml", &*runner)]),
+            request.clone(),
+        ),
+        (
+            "doctest arguments",
+            lab(manifest, args, &[locked]),
+            request.clone(),
+        ),
+        (
+            "own harness",
+            lab(&harness, unit, &[locked, ("tests/own.rs", own)]),
+            request.clone(),
+        ),
+        (
+            "ignored lock file",
+            lab(manifest, unit, &[(".gitignore", "Cargo.lock\n")]),
+            request.clone(),
+        ),
+        (
+            "build folder",
+            lab(manifest, unit, &[locked, (".cargo/config.toml", &*build)]),
+            request,
+        ),
+    ]);
+    // Another checkout can leave its own test program in a shared folder.
+    assert!(!elsewhere.exists());
+}
+#[test]
+fn python_child_processes() -> Result<()> {
+    // The child uses the system encoding, as it does outside of Kivuno.
+    let plain = r#"import os, subprocess, sys, unittest
+class T(unittest.TestCase):
+    def test_child(self):
+        self.assertNotIn("PYTHONIOENCODING", os.environ)
+        open("left.txt", "w").close()
+"#;
+    let lab = Lab::new(&[("test_sample.py", plain)]);
+    lab.run("1", json!({"suite":"python"}))?;
+    // A file that the tests left does not block the next run.
+    lab.run(
+        "2",
+        json!({"suite":"python","parent":"1","goal":adds("a.txt")}),
+    )?;
+    assert!(!lab.base().join("1/work/left.txt").exists());
+    Ok(())
+}
+/// An editable install puts the original `src` on the path of every Python process.
+#[test]
+fn python_path_of_another_checkout() {
+    let runner = include_str!("harness/unittest_run.py");
+    let tmp = tempfile::tempdir().unwrap();
+    let (other, top) = (tmp.path().join("other"), tmp.path().join("top"));
+    for (dir, value) in [(&other, 1), (&top, 2)] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/sample.py"), format!("value = {value}\n")).unwrap();
+    }
+    let test = r#"import subprocess, sys, unittest
+from unittest import mock
+class T(unittest.TestCase):
+    def test_child(self):
+        code = "import sample; print(sample.value)"
+        self.assertEqual(subprocess.check_output([sys.executable, "-c", code]).strip(), b"2")
+    def test_import(self):
+        with mock.patch.dict(sys.modules):
+            import sample
+            self.assertEqual(sample.value, 2)
+"#;
+    fs::write(top.join("test_sample.py"), test).unwrap();
+    fs::write(tmp.path().join("run.py"), runner).unwrap();
+    let report = tmp.path().join("report.json");
+    let mut child = command("python")
+        .arg(tmp.path().join("run.py"))
+        .current_dir(&top)
+        .env("PYTHONPATH", other.join("src"))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let spec = json!({"path":".","report":report,"top":top,"others":[other]});
+    write!(child.stdin.take().unwrap(), "{spec}").unwrap();
+    assert!(child.wait().unwrap().success());
+    let report: V = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(report["strays"], json!([]));
+}
+#[test]
+fn node_outcomes_and_names() {
+    let head = "const {test} = require('node:test');\n";
+    let wrong =
+        format!("{head}test('adds', {{expectFailure: true}}, () => {{ throw new Error(); }});\n");
+    let lab = Lab::new(&[("checks/a.js", &wrong)]);
+    let request = json!({"suite":"node","suite_path":"checks"});
+    let counts = lab.rejected("1", request.clone(), "No effective passes");
+    assert_eq!(counts["expected_failures"], 1);
+    let named = format!("{head}test(__filename, () => {{}});\n");
+    accepted(vec![(
+        "named like its file",
+        Lab::new(&[("checks/a.js", &named)]),
+        request,
+    )]);
+    // The records folder can be reached through a junction, where Node reports real paths.
+    let lab = Lab::new(&[("checks/a.js", &format!("{head}test('one', () => {{}});\n"))]);
+    let real = lab.base().with_file_name("real");
+    fs::rename(lab.base(), &real).unwrap();
+    let link = command("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([lab.base(), real])
+        .output();
+    assert!(link.unwrap().status.success());
+    let request = json!({"suite":"node","suite_path":"checks","required":["checks/a.js > one"]});
+    lab.run("1", request).unwrap();
+}
+#[test]
+fn a_sparse_checkout_is_tested_whole() -> Result<()> {
+    let slow = case("    def test_slow(self): self.fail()\n");
+    let lab = Lab::new(&[
+        ("test_a.py", &case(PASS)),
+        ("slow/test_b.py", &slow),
+        ("slow/__init__.py", ""),
+    ]);
+    let patterns = ["sparse-checkout", "set", "--no-cone", "/*", "!/slow/"];
+    git(&lab.root(), &patterns)?;
+    lab.rejected("1", json!({"suite":"python"}), "1 failed");
+    // The checkout of the user stays sparse.
+    assert!(!lab.root().join("slow").exists());
+    assert!(git(&lab.root(), &["status", "--porcelain"])?.is_empty());
+    Ok(())
+}
+#[test]
+fn whitespace_rules_follow_the_text() -> Result<()> {
+    let add = |path: &str, text: &str| json!({"suite":"diff","goal":edits(json!([{"path":path,"find":"","replace":text}]))});
+    let attributes = Lab::new(&[(".gitattributes", "*.txt whitespace=trailing-space\n")]);
+    let strict = Lab::new(&[]);
+    git(&strict.root(), &["config", "core.autocrlf", "true"])?;
+    git(&strict.root(), &["config", "core.safecrlf", "true"])?;
+    accepted(vec![
+        ("heading", Lab::new(&[]), add("a.md", "Install\n=======\n")),
+        ("line endings", attributes, add("a.txt", "one\r\ntwo\r\n")),
+        ("safecrlf", strict, add("a.txt", "one\n")),
+    ]);
+    let lab = Lab::new(&[]);
+    let conflict = "a\n<<<<<<< one\nb\n=======\nc\n>>>>>>> two\n";
+    let error = lab.run("1", add("a.md", conflict)).unwrap_err().to_string();
+    assert!(
+        error.contains("a.md:4: leftover conflict marker"),
+        "{error}"
+    );
+    let lab = Lab::new(&[]);
+    let both = edits(json!([
+        {"path":"+b.md","find":"","replace":"one \n"},
+        {"path":"+a.md","find":"","replace":"one\n\n"},
+    ]));
+    let error = lab.run("1", json!({"suite":"diff","goal":both}));
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("+a.md:2: new blank line"), "{error}");
+    assert!(error.contains("+b.md:1: trailing whitespace"), "{error}");
+    Ok(())
+}
 #[test]
 fn cargo_documentation_tests() -> Result<()> {
     let manifest = |edition: &str| {

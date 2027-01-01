@@ -58,14 +58,35 @@ impl Suite {
     pub fn functional(&self) -> bool {
         self.kind != "diff"
     }
-    pub fn command(&self) -> String {
+    /// Cargo cannot use `--locked` in a project that does not commit its lock file.
+    fn locked(&self, root: &Path) -> bool {
+        let manifest = root.join(&self.path).join("Cargo.toml");
+        let found = command("cargo")
+            .current_dir(root)
+            .args(["locate-project", "--workspace", "--message-format=plain"])
+            .arg("--manifest-path")
+            .arg(manifest)
+            .output();
+        let found = found.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+        let folder = found
+            .ok()
+            .and_then(|f| Some(Path::new(&f).parent()?.to_owned()));
+        folder
+            .is_none_or(|f| git(&f, &["ls-files", "--", "Cargo.lock"]).is_ok_and(|l| !l.is_empty()))
+    }
+    pub fn command(&self, root: &Path) -> String {
+        let locked = if self.kind == "cargo" && !self.locked(root) {
+            ""
+        } else {
+            " --locked"
+        };
         match (self.kind.as_str(), self.path.as_str()) {
             ("diff", _) => "git diff --cached --check".into(),
             ("python", p) => format!("python -B -m unittest discover -s {p} -v"),
             ("node", ".") => "node --test".into(),
             ("node", p) => format!("node --test \"{p}/**/*.{{js,cjs,mjs}}\""),
-            (_, ".") => "cargo test --locked --offline".into(),
-            (_, p) => format!("cargo test --locked --offline --manifest-path {p}/Cargo.toml"),
+            (_, ".") => format!("cargo test{locked} --offline"),
+            (_, p) => format!("cargo test{locked} --offline --manifest-path {p}/Cargo.toml"),
         }
     }
 }
@@ -316,7 +337,8 @@ pub fn check(
     stop: &AtomicBool,
     dir: &Path,
 ) -> Result<Receipt> {
-    collect(root, suite, &suite.kind, tree, stop, dir)
+    let limit = Duration::from_secs(30 * 60);
+    collect(root, suite, &suite.kind, tree, stop, dir, limit)
 }
 /// `program` differs from the suite kind only when tests simulate a missing interpreter.
 fn collect(
@@ -326,11 +348,12 @@ fn collect(
     tree: &str,
     stop: &AtomicBool,
     dir: &Path,
+    limit: Duration,
 ) -> Result<Receipt> {
     let mut r = Receipt {
         class: Class::Functional,
         tree: tree.into(),
-        command: suite.command(),
+        command: suite.command(root),
         suite: suite.clone(),
         ..Default::default()
     };
@@ -403,19 +426,28 @@ fn collect(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if stop.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(600) {
+        let stopped = stop.load(Ordering::Relaxed);
+        if stopped || start.elapsed() > limit {
             drop(group);
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Test stopped")
+            r.log = tail(&log, 4000)?;
+            clear(&top, &bay, &mut r.log)?;
+            ensure!(!stopped, "Test stopped");
+            r.problems.push(format!(
+                "The tests, with any build, did not end within {} minutes",
+                limit.as_secs() / 60
+            ));
+            return Ok(r);
         }
         thread::sleep(Duration::from_millis(150));
     };
     // Whatever the tests left running could still write to the tree that they tested.
     drop(group);
+    r.log = tail(&log, 4000)?;
+    clear(&top, &bay, &mut r.log)?;
     r.exit = status.to_string();
     r.success = status.success();
-    r.log = tail(&log, 4000)?;
     let results = if suite.kind == "cargo" {
         libtest(&bay)
     } else {
@@ -435,6 +467,22 @@ fn collect(
     Ok(r)
 }
 
+/// Move files that the tests left out of the worktree, where they would stop the next check.
+/// There were none before the tests. A file that is in use stays and is named by that check.
+fn clear(top: &str, bay: &Path, log: &mut String) -> Result<()> {
+    let top = Path::new(top);
+    let names = git(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for name in names.split_terminator('\0') {
+        log.push_str(&format!(
+            "\nMoved {name}, which the tests left, to {}",
+            bay.display()
+        ));
+        let to = bay.join("left").join(name);
+        fs::create_dir_all(to.parent().unwrap_or(bay))?;
+        let _ = fs::rename(top.join(name.trim_end_matches('/')), to);
+    }
+    Ok(())
+}
 /// The end of a log. Tests can print more than fits in memory.
 fn tail(path: &Path, limit: u64) -> Result<String> {
     let mut file = fs::File::open(path)?;
@@ -457,9 +505,7 @@ fn prepare(
         "python" => {
             let runner = bay.join("unittest_run.py");
             fs::write(&runner, include_str!("harness/unittest_run.py"))?;
-            // Output goes to a file, where Python would use the ANSI code page and fail on
-            // any other character. The log is read as UTF-8.
-            c.env("PYTHONIOENCODING", "utf-8").arg("-B").arg(runner);
+            c.arg("-B").arg(runner);
         }
         "node" => {
             let reporter = bay.join("node_reporter.mjs");
@@ -497,25 +543,34 @@ fn prepare(
             };
             // Cargo starts each test binary through this wrapper, which asks libtest to
             // write outcomes to a new file beside it and then lists all tests of the binary.
-            let wrapper = bay.join("libtest.cmd");
+            let wrapper = bay.join("kivuno-libtest.cmd");
             fs::write(
                 &wrapper,
                 include_str!("harness/libtest.cmd").replace('\n', "\r\n"),
             )?;
+            // The variable replaces a runner of the project, where a `--config` value fails to
+            // merge with it. Cargo splits the value at spaces, so the folder goes on PATH.
+            let mut paths = vec![bay.to_owned()];
+            paths.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            let triple = host.to_uppercase().replace(['-', '.'], "_");
+            c.env("PATH", std::env::join_paths(paths)?).env(
+                format!("CARGO_TARGET_{triple}_RUNNER"),
+                "kivuno-libtest.cmd",
+            );
             let top = git(root, &["rev-parse", "--show-toplevel"])?;
-            // JSON string escapes are valid in a TOML basic string.
+            let target = Path::new(&top).parent().unwrap_or(root);
+            let target = target.join("cargo-target");
+            // A folder shared between checkouts can hold a fresh-looking binary that was
+            // built from another tree. JSON string escapes are valid in a TOML basic string.
             c.arg("--config")
-                .arg(format!("target.{host}.runner=[{}]", json!(wrapper)))
-                .args(["test", "--locked", "--offline"])
-                // A target folder shared between checkouts can hold a fresh-looking binary
-                // that was built from another tree.
-                .arg("--target-dir")
-                .arg(
-                    Path::new(&top)
-                        .parent()
-                        .unwrap_or(root)
-                        .join("cargo-target"),
-                );
+                .arg(format!("build.build-dir={}", json!(target)))
+                .arg("test");
+            if suite.locked(root) {
+                c.arg("--locked");
+            }
+            c.arg("--offline").arg("--target-dir").arg(target);
             if suite.path != "." {
                 c.arg("--manifest-path")
                     .arg(format!("{}/Cargo.toml", suite.path));
@@ -640,6 +695,7 @@ mod tests {
                 &self.tree(),
                 &AtomicBool::new(false),
                 self.tmp.path(),
+                Duration::from_secs(600),
             )
             .unwrap()
         }
@@ -817,6 +873,25 @@ mod tests {
         let before = size();
         thread::sleep(Duration::from_secs(2));
         assert_eq!(size(), before, "a process survived the check");
+    }
+    #[test]
+    fn a_time_limit_is_named() {
+        let b = Bench::new();
+        helper(&b, "open('left.txt', 'w').close(); time.sleep(300)");
+        let suite = Suite::new(&b.root(), "python", "checks", &[], 1).unwrap();
+        let (stop, limit) = (AtomicBool::new(false), Duration::from_secs(8));
+        let r = collect(
+            &b.root(),
+            &suite,
+            "python",
+            &b.tree(),
+            &stop,
+            b.tmp.path(),
+            limit,
+        );
+        let error = r.unwrap().qualify(&b.tree()).unwrap_err().to_string();
+        assert!(error.contains("did not end within"), "{error}");
+        assert!(!b.root().join("left.txt").exists());
     }
     #[test]
     fn stopped_tests_leave_no_process() {

@@ -102,6 +102,19 @@ pub fn worktree(root: &Path, dir: &Path, branch: &str) -> Result<PathBuf> {
             "HEAD",
         ],
     )?;
+    // Git copies the patterns of a sparse checkout. Tests need every file.
+    if git(
+        dir,
+        &[
+            "config",
+            "--type=bool",
+            "--default=false",
+            "core.sparseCheckout",
+        ],
+    )? == "true"
+    {
+        git(dir, &["sparse-checkout", "disable"])?;
+    }
     Ok(dir.join(prefix.trim_end_matches('/')))
 }
 #[derive(Serialize, Deserialize, Debug)]
@@ -307,21 +320,62 @@ pub fn reviewed(root: &Path, seen: &Changes) -> Result<Changes> {
     Ok(out)
 }
 /// `git diff --check` on the staged tree. Edits keep the line endings of a file, so a CRLF
-/// ending is not trailing whitespace.
+/// ending is not trailing whitespace. A line of `=` alone is a heading and no conflict.
 pub fn whitespace(root: &Path) -> Result<()> {
     let rules = git(
         root,
         &["config", "--get", "--default", "", "core.whitespace"],
     )?;
     let rules = format!("core.whitespace={rules},cr-at-eol");
-    git(root, &["-c", &rules, "diff", "--cached", "--check"])?;
+    let args = ["-c", &rules, "diff", "--no-color", "--cached", "--check"];
+    let out = git_command(root, &args).output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    if out.status.code() != Some(2) {
+        return text(&args, out).map(drop);
+    }
+    let report = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut lines = report.split('\n').peekable();
+    let mut found = vec![];
+    let mut dividers = vec![];
+    while let Some(line) = lines.next() {
+        let alone = line.ends_with(" marker") || line.ends_with(" at EOF.");
+        let content = lines.next_if(|l| !alone && l.starts_with('+'));
+        if let Some(at) = line.strip_suffix(": leftover conflict marker") {
+            let (name, number) = at.rsplit_once(':').context("Unreadable git diff")?;
+            let staged = git_command(root, &["show", &format!(":{name}")]).output()?;
+            let staged = String::from_utf8_lossy(&staged.stdout).into_owned();
+            let number: usize = number.parse()?;
+            let marker = staged.split('\n').nth(number.saturating_sub(1));
+            dividers.push((name, marker.is_some_and(|m| m.starts_with('=')), line));
+        } else if let Some(content) = content {
+            // An attribute can replace the rule for CRLF.
+            let crlf = content.strip_suffix('\r');
+            let clean = crlf.is_some_and(|c| !c.ends_with([' ', '\t', '\r']));
+            if !(line.ends_with(": trailing whitespace.") && clean) {
+                found.extend([line, content]);
+            }
+        } else if !line.is_empty() {
+            found.push(line);
+        }
+    }
+    let conflict = |name: &str| {
+        dividers
+            .iter()
+            .any(|(n, divider, _)| *n == name && !divider)
+    };
+    found.extend(dividers.iter().filter(|(n, ..)| conflict(n)).map(|d| d.2));
+    let found: String = found.join("\n").chars().take(1500).collect();
+    ensure!(found.is_empty(), "git diff failed. {found}");
     Ok(())
 }
 pub fn stage(root: &Path, seen: &Changes) -> Result<String> {
     // Windows accepts about 32,000 characters in one command, and a path has up to 220.
     let names: Vec<_> = seen.keys().map(String::as_str).collect();
     for part in names.chunks(100) {
-        git(root, &[&["add", "--"], part].concat())?;
+        let add = ["-c", "core.safecrlf=false", "add", "--"];
+        git(root, &[&add, part].concat())?;
     }
     whitespace(root)?;
     let names = git(root, &["diff", "--cached", "--name-only", "-z"])?;
@@ -359,6 +413,15 @@ pub fn settled(root: &Path, tree: &str, untracked: bool) -> Result<()> {
         !tree.is_empty() && git(root, &["write-tree"])? == tree,
         "Staged tree changed since checks"
     );
+    if untracked {
+        // Git reports no difference for a file that is left out of the checkout or that it
+        // was told to assume unchanged.
+        let top = git(root, &["rev-parse", "--show-toplevel"])?;
+        let list = git(Path::new(&top), &["ls-files", "-v"])?;
+        if let Some(line) = list.lines().find(|l| !l.starts_with('H')) {
+            bail!("Git does not compare {} with its tree", &line[2..]);
+        }
+    }
     let files = if untracked { "all" } else { "no" };
     let status = git(
         root,
