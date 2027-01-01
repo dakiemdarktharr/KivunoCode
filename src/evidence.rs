@@ -117,6 +117,8 @@ struct Report {
     /// Project files that came from another checkout and not from the tested tree.
     #[serde(default)]
     strays: Vec<String>,
+    #[serde(default)]
+    unverified_child: bool,
 }
 impl Report {
     fn note(&mut self, id: String, outcome: Outcome) {
@@ -209,6 +211,11 @@ impl Receipt {
                 report.unfinished.len(),
                 few.collect::<Vec<_>>().join(", ")
             ));
+        }
+        if report.unverified_child {
+            self.problems.push(
+                "Cannot verify a Python child using paths from another checkout without import tracking. Run it in the tested tree".into()
+            );
         }
         if let Some(file) = report.strays.first() {
             self.problems.push(format!(

@@ -1726,3 +1726,110 @@ fn python_project_owns_the_import_watch_name() -> Result<()> {
         json!({"suite":"python","required":["test_value.T.test_watch"]}),
     )
 }
+
+#[test]
+fn subfolder_mixed_index_spelling_survives_staged_follow_up() -> Result<()> {
+    let lab = Lab::new(&[("Docs/a.md", "one\n")]);
+    let root = lab.root();
+    let blob = git(&root, &["rev-parse", "HEAD:Docs/a.md"])?;
+    git(
+        &root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},docs/b.md"),
+        ],
+    )?;
+    git(&root, &["commit", "-m", "mixed"])?;
+    git(&root, &["restore", "--worktree", "."])?;
+    let sub = root.join("Docs");
+    let edit = edits(json!([{"path":"b.md","find":"one","replace":"two"}]));
+    lab.run_in(&sub, "1", json!({"suite":"diff","goal":edit}))?;
+    let work = lab.base().join("1/work");
+    assert_eq!(git(&work, &["show", ":docs/b.md"])?, "two");
+    fs::write(work.join("Docs/b.md"), "three\n")?;
+    git(&work, &["add", "--", "docs/b.md"])?;
+    let next = edits(json!([{"path":"b.md","find":"three","replace":"four"}]));
+    lab.run_in(&sub, "2", json!({"suite":"diff","goal":next,"parent":"1"}))?;
+    assert_eq!(git(&work, &["show", ":docs/b.md"])?, "four");
+    assert_eq!(
+        git(&work, &["diff", "--cached", "--name-only"])?,
+        "docs/b.md"
+    );
+    Ok(())
+}
+
+#[test]
+fn python_private_child_env_in_other_checkout() {
+    foreign_import(
+        r#"subprocess.run([sys.executable,"-B","-c","import sample; assert sample.x == 1"], cwd=other, check=True, env={"APP_MODE":"test"})"#,
+    );
+}
+
+#[test]
+fn python_isolated_child_in_other_checkout() {
+    foreign_import(
+        r#"subprocess.run([sys.executable,"-BS","-c","import sample; assert sample.x == 1"], cwd=other, check=True)"#,
+    );
+}
+
+#[test]
+fn python_private_child_env_in_tested_tree_is_untouched() -> Result<()> {
+    let test = case(
+        r#"    def test_child(self):
+        import subprocess
+        code = "import os,sample; assert sample.x == 2; assert 'PYTHONPATH' not in os.environ"
+        subprocess.run([sys.executable,'-B','-c',code],check=True,env={'APP_MODE':'test'})
+"#,
+    );
+    Lab::new(&[("sample.py", "x = 2\n"), ("test_env.py", &test)])
+        .run("1", json!({"suite":"python"}))
+}
+
+#[test]
+fn python_no_environment_child_in_other_checkout() {
+    foreign_import(
+        r#"subprocess.run([sys.executable,"-E","-B","-c","import sample; assert sample.x == 1"], cwd=other, check=True)"#,
+    );
+}
+
+#[test]
+fn python_private_env_script_from_other_checkout() {
+    foreign_import(
+        r#"subprocess.run([sys.executable,"-B",other / "sample.py"], check=True, env={"APP_MODE":"test"})"#,
+    );
+}
+
+#[test]
+fn subfolder_case_changed_on_disk_is_still_a_project() -> Result<()> {
+    let lab = Lab::new(&[("Docs/a.md", "one\n")]);
+    let root = lab.root();
+    fs::rename(root.join("Docs"), root.join("docs"))?;
+    let edit = edits(json!([{"path":"a.md","find":"one","replace":"two"}]));
+    lab.run_in(&root.join("docs"), "1", json!({"suite":"diff","goal":edit}))?;
+    assert_eq!(
+        git(&lab.base().join("1/work"), &["show", ":Docs/a.md"])?,
+        "two"
+    );
+    Ok(())
+}
+
+#[test]
+fn python_private_child_path_points_to_other_checkout() {
+    let test = r#"import pathlib, subprocess, sys, unittest
+class T(unittest.TestCase):
+    def test_old(self):
+        git = ["git","rev-parse","--path-format=absolute","--git-common-dir"]
+        other = pathlib.Path(subprocess.check_output(git, text=True, encoding="utf-8").strip()).parent
+        subprocess.run([sys.executable,"-B","-c","import sample; assert sample.x == 1"],
+                       check=True,env={"PYTHONPATH":str(other / "src")})
+"#;
+    let lab = Lab::new(&[("src/sample.py", "x = 1\n"), ("test_a.py", test)]);
+    let goal = edits(json!([{"path":"src/sample.py","find":"x = 1","replace":"x = 2"}]));
+    lab.rejected(
+        "1",
+        json!({"suite":"python","goal":goal}),
+        "another checkout",
+    );
+}

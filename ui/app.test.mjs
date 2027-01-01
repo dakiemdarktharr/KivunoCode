@@ -524,3 +524,58 @@ test("a failed turn leaves the online list before the checker finishes", () => {
   assert.doesNotMatch(html, />edit</);
   assert.equal(p.read('tasks.get("edit").status'), "blocked");
 });
+
+test("reloading a completed parent cannot authorize a refused queue dialog", () => {
+  const p = page();
+  const previous = {
+    type: "load", run,
+    events: [{ at: 1, id: "host", tag: "complete", text: "", meta: {} }],
+  };
+  p.receive(previous);
+  p.$("#prompt").value = "first";
+  p.click("run");
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  p.receive({ type: "running" });
+  p.$("#prompt").value = "second";
+  p.click("run");
+  p.event("host", "blocked");
+  p.receive({ type: "idle", history: [] });
+  assert.equal(p.sent.at(-1).op, "load");
+  p.receive(previous);
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  assert.equal(p.sent.filter((m) => m.op === "run").length, 1);
+  assert.equal(p.$("#prompt").value, "first\n\nsecond");
+  p.click("run");
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  assert.equal(p.sent.at(-1).goal, "first\n\nsecond");
+  assert.equal(p.sent.at(-1).parent, "1");
+});
+
+test("format-only requests omit hidden suite details", () => {
+  const p = page();
+  p.$("#prompt").value = "format";
+  p.$("#mode").value = "code";
+  p.click("run");
+  p.$("#suite").value = "python";
+  p.$("#suite").onchange();
+  p.$("#suitepath").value = "D:\\demo\\tests";
+  p.$("#required").value = "test_one.T.test_ok";
+  p.$("#minimum").value = "3";
+  p.$("#suite").value = "diff";
+  p.$("#suite").onchange();
+  assert.equal(p.$("#declared").hidden, true);
+  p.$("#consent").checked = true;
+  p.$("#push").checked = true;
+  p.click("dispatch");
+  assert.equal(p.sent.some((m) => m.op === "run"), false);
+  p.$("#push").checked = false;
+  p.click("dispatch");
+  const request = p.sent.at(-1);
+  assert.equal(request.suite, "diff");
+  assert.equal(request.suite_path, "");
+  assert.deepEqual(request.required, []);
+  assert.equal(request.minimum, 1);
+});

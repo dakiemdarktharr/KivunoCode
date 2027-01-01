@@ -317,7 +317,8 @@ nav .add {
   min-height: 0;
   min-width: 0;
   overflow: hidden;
-  padding: 10px 4px 3px 12px;
+  /* FitAddon uses the parent border box as its available grid size. */
+  margin: 10px 4px 3px 12px;
 }
 .xterm {
   height: 100%;

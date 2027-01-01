@@ -385,8 +385,19 @@ fn start() -> Result<()> {
                 }),
                 "quit" if !host.busy.load(Ordering::SeqCst) => *flow = ControlFlow::Exit,
                 "smoke-ok" if smoke => {
-                    println!("PASS WebView, IPC and PTY");
-                    *flow = ControlFlow::Exit;
+                    if ["width", "height"]
+                        .iter()
+                        .all(|k| v[*k].as_f64().is_some_and(|n| n > 0.))
+                        && ["right", "bottom"]
+                            .iter()
+                            .all(|k| v[*k].as_f64().is_some_and(|n| n >= 0.))
+                    {
+                        println!("PASS WebView, IPC and PTY");
+                        *flow = ControlFlow::Exit;
+                    } else {
+                        eprintln!("Terminal does not fit its pane: {v}");
+                        *flow = ControlFlow::ExitWithCode(1);
+                    }
                 }
                 "timeout" if smoke => {
                     eprintln!("Smoke failed");

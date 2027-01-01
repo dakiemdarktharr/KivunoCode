@@ -1,6 +1,7 @@
 """Remember project code executed from another checkout, even after unloading."""
 
 import os
+import re
 import sys
 
 
@@ -21,12 +22,62 @@ def counterpart(path, top, others):
     return None
 
 
+def unverified_child(args, startup, top, others):
+    """Notice direct Python launches that cannot load the child import hook.
+
+    Do not change the child's command, environment or working directory.
+    Only the interpreter options and script path matter, never the code after -c.
+    """
+    executable, command, cwd, env = args
+    # subprocess audits a Windows command line or a list on POSIX.
+    if isinstance(command, str):
+        command = [s.strip('"') for s in re.findall(r'"[^"]*"|\S+', command)]
+    if not command:
+        return False
+    name = os.path.basename(os.fsdecode(executable or command[0]))
+    if not re.fullmatch(r"pythonw?(?:\d+(?:\.\d+)?)?(?:\.exe)?", name, re.I):
+        return False
+    cwd = os.fsdecode(cwd) if cwd else os.getcwd()
+    paths = (os.environ if env is None else env).get("PYTHONPATH", "").split(os.pathsep)
+    watched = startup in paths
+    script = None
+    options = iter(command[1:])
+    for item in options:
+        arg = os.fsdecode(item)
+        if arg in ("-c", "-m", "-"):
+            break
+        if arg in ("-W", "-X", "--check-hash-based-pycs"):
+            next(options, None)
+        elif arg == "--" or not arg.startswith("-"):
+            script = os.fsdecode(next(options, "")) if arg == "--" else arg
+            break
+        elif re.fullmatch(r"-[a-zA-Z]+", arg):
+            if "E" in arg or "I" in arg:
+                paths = []
+                watched = False
+            if "S" in arg:
+                watched = False
+    if watched:
+        return False
+    # All relative paths are interpreted in the child's working directory.
+    locations = [cwd, *(os.path.join(cwd, p) for p in paths if p)]
+    if script:
+        locations.append(os.path.join(cwd, script))
+    return any(counterpart(path, top, others) for path in locations)
+
+
 def watch(top, others, marker):
     if not others:
         return
     seen = set()
+    here = os.path.dirname(marker)
+    startup = os.path.join(here, "startup")
 
     def record(event, args):
+        if event == "subprocess.Popen" and unverified_child(args, startup, top, others):
+            # An unobserved child is not evidence of an actual foreign import.
+            with open(os.path.join(here, "unverified-child"), "a"):
+                pass
         if event != "exec":
             return
         file = args[0].co_filename

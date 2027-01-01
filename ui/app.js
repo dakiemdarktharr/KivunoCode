@@ -30,7 +30,7 @@ let info = {},
   smokeText = "",
   pending = null,
   starting = false,
-  reviewingQueue = false,
+  queueBlocked = false,
   retry = null,
   liveSnapshot = false,
   search = "",
@@ -502,7 +502,7 @@ function prepare() {
   }
   const coding = $("#mode").value === "code",
     lead = $("#leader").value;
-  reviewingQueue = busy;
+  queueBlocked = false;
   dialog(
     busy ? "Queue a follow-up" : "Review workflow",
     `<p>${coding ? "Edit on an isolated Git branch." : "Inspect sources and write a research record."} Up to 8 tasks, 3 workers at once, 2 attempts and 45 minutes for dispatch.</p><b>Orchestrator · ${esc(account(lead)?.label || "Auto")}</b><h3>Participating profiles</h3>${profiles
@@ -537,7 +537,7 @@ function start(req) {
 }
 function dispatch() {
   if (starting) return;
-  if (reviewingQueue && !busy && events.at(-1)?.tag !== "complete") {
+  if (queueBlocked) {
     modal.close();
     return toast("Follow-up held. Review the blocked run.");
   }
@@ -545,7 +545,8 @@ function dispatch() {
     accounts = all(".member:checked").map((el) => el.value),
     suite = $("#suite")?.value || "",
     push = !!$("#push")?.checked,
-    minimum = suite && suite !== "diff" ? Number($("#minimum").value) : 1,
+    functional = suite && suite !== "diff",
+    minimum = functional ? Number($("#minimum").value) : 1,
     invalidMinimum = !Number.isSafeInteger(minimum) || minimum < 1;
   if (
     invalidMinimum ||
@@ -569,8 +570,8 @@ function dispatch() {
     goal,
     accounts,
     suite,
-    suite_path: $("#suitepath")?.value.trim() || "",
-    required: ($("#required")?.value || "")
+    suite_path: functional ? $("#suitepath").value.trim() : "",
+    required: (functional ? $("#required").value : "")
       .split("\n")
       .map((s) => s.trim())
       .filter(Boolean),
@@ -778,7 +779,17 @@ window.receive = (m) => {
           show("providers");
           show("records");
           show("desk");
-          send("smoke-ok");
+          t.fit.fit();
+          const screen = t.term.element
+            .querySelector(".xterm-screen")
+            .getBoundingClientRect();
+          const surface = t.term.element.parentElement.getBoundingClientRect();
+          send("smoke-ok", {
+            width: screen.width,
+            height: screen.height,
+            right: surface.right - screen.right,
+            bottom: surface.bottom - screen.bottom,
+          });
         }
       }
       break;
@@ -835,6 +846,9 @@ window.receive = (m) => {
       }
       break;
     case "idle":
+      // A refused start reloads its parent. That older record must not
+      // authorize a queue dialog that was opened during this attempt.
+      queueBlocked = !active || events.at(-1)?.tag !== "complete";
       busy = false;
       for (const a of profiles.filter((a) => a.online))
         if (!queued) send("refresh", { id: a.id });

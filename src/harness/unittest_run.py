@@ -203,6 +203,7 @@ def main():
         "repeated": done.result.repeated,
         "unfinished": done.result.unfinished,
         "strays": sorted(foreign),
+        "unverified_child": os.path.exists(os.path.join(here, "unverified-child")),
     }
     with open(spec["report"], "x", encoding="utf-8") as f:
         json.dump(report, f)

@@ -86,10 +86,22 @@ pub fn worktree(root: &Path, dir: &Path, branch: &str) -> Result<PathBuf> {
         git(root, &["status", "--porcelain"])?.is_empty(),
         "Commit or stash changes first. Code starts from a clean Git HEAD."
     );
-    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
-    if !prefix.is_empty() {
-        git(root, &["rev-parse", "--verify", "HEAD:./"])
-            .context("Commit the project folder first")?;
+    let mut prefix = git(root, &["rev-parse", "--show-prefix"])?;
+    if !prefix.is_empty() && git(root, &["rev-parse", "--verify", "HEAD:./"]).is_err() {
+        // A case-only rename on disk can leave the index and HEAD unchanged.
+        // Only accept a committed directory resolving to the very same folder.
+        let top = PathBuf::from(git(root, &["rev-parse", "--show-toplevel"])?);
+        let real = root.canonicalize()?;
+        let wanted = prefix.trim_end_matches('/').to_lowercase();
+        let trees = git(&top, &["ls-tree", "-r", "-d", "-z", "--name-only", "HEAD"])?;
+        prefix = trees
+            .split_terminator('\0')
+            .find(|path| {
+                path.to_lowercase() == wanted
+                    && top.join(path).canonicalize().as_ref().ok() == Some(&real)
+            })
+            .context("Commit the project folder first")?
+            .to_owned();
     }
     git(
         root,
@@ -302,27 +314,37 @@ pub fn verify(root: &Path, seen: &Changes) -> Result<()> {
 }
 /// Windows can show a different spelling from Git, even for two paths in the
 /// same folder. Git pathspecs must use the index spelling to stage the right bytes.
-fn indexed_names(root: &Path, seen: &Changes) -> Result<BTreeMap<String, String>> {
-    let mut out = BTreeMap::new();
-    let wanted: BTreeMap<_, _> = seen.keys().map(|n| (n.to_lowercase(), n)).collect();
+struct Index {
+    top: PathBuf,
+    prefix: String,
+    names: BTreeMap<String, String>,
+}
+fn indexed_names(root: &Path, seen: &Changes) -> Result<Index> {
+    // Git filters by the exact prefix when invoked below the worktree root.
+    let top = PathBuf::from(git(root, &["rev-parse", "--show-toplevel"])?);
+    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
+    let wanted: BTreeMap<_, _> = seen
+        .keys()
+        .map(|n| (format!("{prefix}{n}").to_lowercase(), n))
+        .collect();
+    let mut names = BTreeMap::new();
     if !wanted.is_empty() {
-        let names = git(root, &["ls-files", "-z"])?;
-        for name in names.split_terminator('\0') {
-            let key = name.to_lowercase();
-            if let Some(path) = wanted.get(&key) {
-                if name != **path
-                    && root.join(path).canonicalize().ok() != root.join(name).canonicalize().ok()
+        let files = git(&top, &["ls-files", "-z"])?;
+        for name in files.split_terminator('\0') {
+            if let Some(path) = wanted.get(&name.to_lowercase()) {
+                if name != format!("{prefix}{path}")
+                    && root.join(path).canonicalize().ok() != top.join(name).canonicalize().ok()
                 {
                     continue;
                 }
                 ensure!(
-                    out.insert(key, name.to_owned()).is_none(),
+                    names.insert(path.to_lowercase(), name.to_owned()).is_none(),
                     "Conflicting case for {name}"
                 );
             }
         }
     }
-    Ok(out)
+    Ok(Index { top, prefix, names })
 }
 /// The changes of an earlier run as they are now. A file that differs from its record was
 /// reviewed when it matches the Git index, also if it was removed there.
@@ -332,7 +354,7 @@ pub fn reviewed(root: &Path, seen: &Changes) -> Result<Changes> {
     for (name, digest) in seen {
         let name = spelled(root, name, &Edited::new());
         let file = safe_path(root, &name)?;
-        let indexed = index.get(&name.to_lowercase());
+        let indexed = index.names.get(&name.to_lowercase());
         if indexed.is_none() {
             if file.is_dir() {
                 continue;
@@ -359,7 +381,7 @@ pub fn reviewed(root: &Path, seen: &Changes) -> Result<Changes> {
                 continue;
             }
             ensure!(
-                indexed.is_some_and(|path| git(root, &["diff", "--name-only", "--", path])
+                indexed.is_some_and(|path| git(&index.top, &["diff", "--name-only", "--", path])
                     .is_ok_and(|s| s.is_empty())),
                 "Stale evidence for {name}. Restore the file, or stage your version with Git"
             );
@@ -420,22 +442,27 @@ pub fn whitespace(root: &Path) -> Result<()> {
     Ok(())
 }
 pub fn stage(root: &Path, seen: &Changes) -> Result<String> {
-    // Windows accepts about 32,000 characters in one command, and a path has up to 220.
     let index = indexed_names(root, seen)?;
-    let names: Vec<_> = seen
+    let edited: BTreeSet<_> = seen
         .keys()
-        .map(|n| index.get(&n.to_lowercase()).unwrap_or(n).as_str())
+        .map(|n| {
+            index
+                .names
+                .get(&n.to_lowercase())
+                .cloned()
+                .unwrap_or_else(|| format!("{}{n}", index.prefix))
+        })
         .collect();
-    for part in names.chunks(100) {
+    let names: Vec<_> = edited.iter().map(String::as_str).collect();
+    // Leave room for the project prefix on every path in a Windows command.
+    let batch = (30_000 / (index.prefix.len() + 224)).clamp(1, 100);
+    for part in names.chunks(batch) {
         let add = ["-c", "core.safecrlf=false", "add", "--"];
-        git(root, &[&add, part].concat())?;
+        git(&index.top, &[&add, part].concat())?;
     }
-    whitespace(root)?;
-    let staged = git(root, &["diff", "--cached", "--name-only", "-z"])?;
-    // Git reports paths from the top of the repository.
-    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
+    whitespace(&index.top)?;
+    let staged = git(&index.top, &["diff", "--cached", "--name-only", "-z"])?;
     let files = staged.split_terminator('\0').collect::<BTreeSet<_>>();
-    let edited: BTreeSet<_> = names.iter().map(|s| format!("{prefix}{s}")).collect();
     if let Some(other) = files.iter().find(|f| !edited.contains(**f)) {
         bail!("Staged paths differ from worker outputs: {other}");
     }
