@@ -492,14 +492,56 @@ class T(unittest.TestCase):
     assert_eq!(report["strays"], json!([]));
 }
 #[test]
+fn node_expected_failure_event_is_never_a_pass() {
+    // Cover this reporter event even on runtimes that cannot generate it yet.
+    let script = r#"
+        import report from './src/harness/node_reporter.mjs';
+        const data = { name: 'adds', file: 'checks/a.js', nesting: 0, expectFailure: true };
+        const events = [{ type: 'test:start', data }, { type: 'test:pass', data }];
+        for await (const result of report(events)) process.stdout.write(result);
+    "#;
+    let out = command("node")
+        .args(["--input-type=module", "-e", script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: V = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["outcomes"],
+        json!({"checks/a.js > adds": "expected_failure"})
+    );
+}
+#[test]
 fn node_outcomes_and_names() {
     let head = "const {test} = require('node:test');\n";
     let wrong =
         format!("{head}test('adds', {{expectFailure: true}}, () => {{ throw new Error(); }});\n");
     let lab = Lab::new(&[("checks/a.js", &wrong)]);
     let request = json!({"suite":"node","suite_path":"checks"});
+    // Node 22 treats this as a regular failure. Runtimes that implement
+    // expectFailure report a pass with the flag set. Neither is a real pass.
+    let native = command("node")
+        .current_dir(lab.root())
+        .args(["--test", "checks/a.js"])
+        .output()
+        .unwrap();
     let counts = lab.rejected("1", request.clone(), "No effective passes");
-    assert_eq!(counts["expected_failures"], 1);
+    assert_eq!(counts["passed"], 0);
+    match native.status.code() {
+        Some(0) => {
+            assert_eq!(counts["expected_failures"], 1);
+            assert_eq!(counts["failed"], 0);
+        }
+        Some(1) => {
+            assert_eq!(counts["expected_failures"], 0);
+            assert_eq!(counts["failed"], 1);
+        }
+        code => panic!("Unexpected Node status {code:?}"),
+    }
     let named = format!("{head}test(__filename, () => {{}});\n");
     accepted(vec![(
         "named like its file",
