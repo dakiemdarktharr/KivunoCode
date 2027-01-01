@@ -94,7 +94,7 @@ impl Plan {
     }
 }
 fn structured<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
-    let mut found = None;
+    let mut found: Option<(V, T)> = None;
     let mut error = anyhow::anyhow!("Expected a JSON object");
     let mut at = 0;
     // A reply can have text around the object, also with braces of its own.
@@ -102,11 +102,13 @@ fn structured<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
         let rest = &s[at + i..];
         let mut values = serde_json::Deserializer::from_str(rest).into_iter::<V>();
         let parsed = match values.next() {
-            Some(Ok(_)) => {
+            Some(Ok(value)) => {
                 let end = values.byte_offset();
                 at += i + end;
-                serde_json::from_str(&rest[..end])
+                serde_json::from_str(&rest[..end]).map(|v| (value, v))
             }
+            // The rest of a reply that was cut off could say otherwise.
+            Some(Err(e)) if e.is_eof() => return Err(e.into()),
             Some(Err(e)) => {
                 at += i + 1;
                 Err(e)
@@ -115,13 +117,15 @@ fn structured<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
         };
         match parsed {
             Ok(v) => {
-                ensure!(found.is_none(), "Expected one JSON object, found more");
+                // Some replies repeat the same object.
+                let same = found.as_ref().is_none_or(|f| f.0 == v.0);
+                ensure!(same, "Expected one JSON object, found more");
                 found = Some(v);
             }
             Err(e) => error = e.into(),
         }
     }
-    found.ok_or(error)
+    found.map(|f| f.1).ok_or(error)
 }
 #[derive(Deserialize, Serialize)]
 struct Product {
@@ -791,6 +795,21 @@ mod tests {
         ask().unwrap();
         // The deadline bounds new turns.
         assert!(ask().unwrap_err().to_string().contains("budget expired"));
+    }
+    #[test]
+    fn one_object_per_reply() {
+        let pass = r#"{"verdict":"PASS","observed":"read {a}"}"#;
+        let fail = r#"{"verdict":"FAIL","observed":"wrong"}"#;
+        let read = |s: String| structured::<Verdict>(&s).map(|v| v.verdict);
+        assert_eq!(read(format!("fn a() {{}} {pass} {{}}")).unwrap(), "PASS");
+        assert_eq!(
+            read(format!("{pass}\n```json\n{pass}\n```")).unwrap(),
+            "PASS"
+        );
+        // An example in the text must not decide.
+        read(format!("Not {pass} but {fail}")).unwrap_err();
+        read(format!("{pass} {}", &fail[..20])).unwrap_err();
+        read("{".repeat(3)).unwrap_err();
     }
     #[test]
     fn graph_rules() {
