@@ -183,9 +183,9 @@ impl Host {
             }
             "load" => {
                 let dir = engine::previous(&self.runs, &id)?;
-                ui(
-                    json!({"type":"load","run":serde_json::from_slice::<V>(&fs::read(dir.join("run.json"))?)?,"events":engine::events(&dir)}),
-                );
+                let run: V = serde_json::from_slice(&fs::read(dir.join("run.json"))?)?;
+                ui(json!({"type":"load","live":engine::live(&self.runs, &run),
+                    "run":run,"events":engine::events(&dir)}));
             }
             "stop" => self.stop.store(true, Ordering::SeqCst),
             "run" => {
@@ -388,8 +388,9 @@ fn start() -> Result<()> {
                     *flow = ControlFlow::ExitWithCode(1);
                 }
                 _ => {
+                    let op = string(&v["op"]);
                     if let Err(e) = host.handle(v) {
-                        ui(json!({"type":"error","text":e.to_string()}));
+                        ui(json!({"type":"error","op":op,"text":e.to_string()}));
                     }
                 }
             },

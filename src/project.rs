@@ -269,7 +269,7 @@ pub fn proposed(root: &Path, edits: &[Edit], seen: &Changes) -> Result<Edited> {
     }
     Ok(staged)
 }
-pub fn write(root: &Path, files: &Edited) -> Result<()> {
+pub fn write(root: &Path, files: &Edited, applied: &mut Changes) -> Result<()> {
     for (name, content) in files {
         let file = safe_path(root, name)?;
         fs::create_dir_all(file.parent().unwrap())?;
@@ -281,14 +281,14 @@ pub fn write(root: &Path, files: &Edited) -> Result<()> {
                 .set_permissions(file.metadata()?.permissions())?;
         }
         tmp.persist(file)?;
+        applied.insert(name.clone(), hash(content.as_bytes()));
     }
     Ok(())
 }
 #[cfg(test)]
 pub fn apply(root: &Path, edits: &[Edit], seen: &mut Changes) -> Result<()> {
     let files = proposed(root, edits, seen)?;
-    seen.extend(digests(&files));
-    write(root, &files)
+    write(root, &files, seen)
 }
 pub fn verify(root: &Path, seen: &Changes) -> Result<()> {
     for (name, digest) in seen {
@@ -329,9 +329,30 @@ pub fn reviewed(root: &Path, seen: &Changes) -> Result<Changes> {
     let mut out = Changes::new();
     for (name, digest) in seen {
         let name = spelled(root, name, &Edited::new());
-        let found = fs::read(safe_path(root, &name)?).ok().map(|d| hash(&d));
+        let file = safe_path(root, &name)?;
+        let indexed = index.get(&name.to_lowercase());
+        if indexed.is_none() {
+            if file.is_dir() {
+                continue;
+            }
+            // An output explicitly untracked and ignored by the user stays local.
+            let args = [
+                "--no-literal-pathspecs",
+                "check-ignore",
+                "--quiet",
+                "--",
+                &name,
+            ];
+            let output = git_command(root, &args).output()?;
+            if output.status.success() {
+                continue;
+            }
+            if output.status.code() != Some(1) {
+                text(&args, output)?;
+            }
+        }
+        let found = fs::read(file).ok().map(|d| hash(&d));
         if found.as_ref() != Some(digest) {
-            let indexed = index.get(&name.to_lowercase());
             if indexed.is_none() && found.is_none() {
                 continue;
             }
@@ -429,7 +450,13 @@ pub fn stage(root: &Path, seen: &Changes) -> Result<String> {
     ensure!(
         git(
             root,
-            &["diff", "--cached", "--name-only", "--diff-filter=D"]
+            &[
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=D"
+            ]
         )?
         .is_empty(),
         "File deletion denied"

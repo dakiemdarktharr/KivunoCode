@@ -128,7 +128,12 @@ def redirect(top, others):
 def strays(top, others):
     """Project files that were imported from another checkout than the one under test."""
     for module in list(sys.modules.values()):
-        file = getattr(module, "__file__", None)
+        # Optional modules can raise ImportError on any missing attribute.
+        # Read the module namespace without invoking lazy import hooks.
+        if isinstance(module, type(sys)):
+            file = vars(module).get("__file__")
+        else:
+            file = getattr(module, "__file__", None)
         name = counterpart(file, top, others) if isinstance(file, str) else None
         if name:
             yield name.replace(os.sep, "/")

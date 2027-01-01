@@ -1178,3 +1178,148 @@ fn mixed_directory_case_stages_the_edited_bytes() -> Result<()> {
     assert_eq!(git(&work, &["show", ":docs/b.md"])?, "two");
     Ok(())
 }
+
+#[test]
+fn replaced_or_ignored_outputs_stay_out_of_the_index() -> Result<()> {
+    let lab = Lab::new(&[]);
+    let create = edits(json!([
+        {"path":"scripts","find":"","replace":"one\n"},
+        {"path":"report.txt","find":"","replace":"two\n"}
+    ]));
+    lab.run("1", json!({"suite":"diff","goal":create}))?;
+    let w = lab.base().join("1/work");
+    git(&w, &["rm", "-f", "scripts"])?;
+    git(&w, &["rm", "--cached", "report.txt"])?;
+    fs::create_dir(w.join("scripts"))?;
+    fs::write(w.join("scripts/run.txt"), "keep\n")?;
+    fs::write(w.join(".gitignore"), "report.txt\n")?;
+    git(&w, &["add", "."])?;
+    git(&w, &["commit", "-m", "mine"])?;
+    lab.run(
+        "2",
+        json!({"suite":"diff","parent":"1","goal":adds("new.txt")}),
+    )?;
+    assert_eq!(git(&w, &["diff", "--cached", "--name-only"])?, "new.txt");
+    assert_eq!(fs::read_to_string(w.join("report.txt"))?, "two\n");
+    Ok(())
+}
+
+#[test]
+fn staged_correction_of_a_pushed_output_is_reviewed() -> Result<()> {
+    let lab = Lab::new(&[]);
+    lab.run("1", json!({"suite":"diff","goal":adds("a.txt")}))?;
+    let w = lab.base().join("1/work");
+    git(&w, &["commit", "-m", "verified"])?;
+    let sha = git(&w, &["rev-parse", "HEAD"])?;
+    save(
+        &lab.base().join("1/push.json"),
+        &json!({"sha":sha,"outcome":"pushed"}),
+    )?;
+    fs::write(w.join("a.txt"), "better\n")?;
+    git(&w, &["add", "a.txt"])?;
+    lab.run(
+        "2",
+        json!({"suite":"diff","parent":"1","goal":adds("b.txt")}),
+    )?;
+    assert_eq!(git(&w, &["show", ":a.txt"])?, "better");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_edit_keeps_finished_neighbors() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lab = Lab::new(&[("hello.txt", "")]);
+    // Fail the first plan so the worktree exists without any edits.
+    lab.run("1", json!({"suite":"diff","goal":"broken plan"}))
+        .unwrap_err();
+    let file = lab.base().join("1/work/hello.txt");
+    let _held = fs::OpenOptions::new().read(true).share_mode(1).open(file)?;
+    let error = lab
+        .run("2", json!({"suite":"diff","parent":"1"}))
+        .unwrap_err();
+    assert!(error.to_string().contains("persist"), "{error}");
+    assert_eq!(lab.event("2", "pass")["id"], "audit");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_second_edit_preserves_unstaged_work() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lab = Lab::new(&[("taken", "file\n")]);
+    let create = edits(json!([
+        {"path":"a.txt","find":"","replace":"one\n"},
+        {"path":"taken/b.txt","find":"","replace":"two\n"}
+    ]));
+    lab.run("1", json!({"suite":"diff","goal":create}))
+        .unwrap_err();
+    let w = lab.base().join("1/work");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(w.join("a.txt"))?;
+    let edit = edits(json!([{"path":"a.txt","find":"one","replace":"two"}]));
+    let error = lab
+        .run("2", json!({"suite":"diff","parent":"1","goal":edit}))
+        .unwrap_err();
+    assert!(error.to_string().contains("persist"), "{error}");
+    drop(held);
+    lab.run(
+        "3",
+        json!({"suite":"diff","parent":"2","goal":adds("new.txt")}),
+    )?;
+    assert_eq!(git(&w, &["show", ":a.txt"])?, "one");
+    Ok(())
+}
+
+#[test]
+fn python_optional_module_is_not_imported_by_the_runner() -> Result<()> {
+    let body = r#"import sys, types, unittest
+class Missing(types.ModuleType):
+    def __getattr__(self, name):
+        raise ImportError('optional dependency')
+sys.modules['optional'] = Missing('optional')
+class T(unittest.TestCase):
+    def test_one(self): self.assertEqual(1, 1)
+"#;
+    Lab::new(&[("test_a.py", body)]).run("1", json!({"suite":"python"}))
+}
+
+#[test]
+fn a_staged_deletion_is_not_hidden_by_an_identical_addition() -> Result<()> {
+    let lab = Lab::new(&[("base.txt", "one\n")]);
+    lab.run("1", json!({"suite":"diff","goal":adds("first.txt")}))?;
+    let w = lab.base().join("1/work");
+    git(&w, &["rm", "base.txt"])?;
+    let error = lab
+        .run(
+            "2",
+            json!({"suite":"diff","parent":"1","goal":adds("next.txt")}),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("deletion"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn rejected_provider_replies_are_preserved() {
+    let lab = Lab::new(&[]);
+    let mut missing = vec![];
+    for (id, goal, marker) in [
+        ("1", "invalid task", "bad-task-plan"),
+        ("2", "empty summary", "proposal-content"),
+        ("3", "oversized reply", "reply-end"),
+    ] {
+        lab.run(id, json!({"suite":"diff","goal":goal}))
+            .unwrap_err();
+        let rows = events(&lab.base().join(id));
+        if !rows
+            .iter()
+            .any(|e| e["tag"] == "output" && string(&e["text"]).contains(marker))
+        {
+            missing.push(marker);
+        }
+    }
+    assert!(missing.is_empty(), "{missing:?}");
+}

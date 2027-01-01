@@ -69,7 +69,14 @@ pub fn reply(a: &Account, prompt: &str, resume: &str) -> Result<Answer> {
         }
         json!({"summary":"other result"})
     };
-    let text = if creates && goal("garbled edit") {
+    let text = if planner && goal("invalid task") {
+        json!({"summary":"bad-task-plan","tasks":[]}).to_string()
+    } else if prompt.contains("Assignment: create") && goal("empty summary") {
+        json!({"summary":"","edits":[{"path":"file.txt","find":"","replace":"proposal-content"}]})
+            .to_string()
+    } else if planner && goal("oversized reply") {
+        format!("{}reply-end", "x".repeat(25000))
+    } else if creates && goal("garbled edit") {
         "I could not finish {".into()
     } else if goal("with prose") {
         format!("I read `fn main() {{` first.\n{value}\nThat is all {{}}.")

@@ -336,3 +336,108 @@ test("text typed later returns when the host refuses the follow-up", () => {
   p.receive({ type: "running" });
   assert.equal(p.$("#prompt").value, "");
 });
+
+test("a queue dialog cannot start work after a blocked run", () => {
+  const p = page();
+  p.receive({ type: "running" });
+  p.event("lead", "user", run);
+  p.$("#prompt").value = "wait for success";
+  p.click("run");
+  p.event("host", "blocked");
+  p.receive({ type: "idle", history: [] });
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  assert.equal(p.sent.some((m) => m.op === "run"), false);
+  assert.equal(p.$("#prompt").value, "wait for success");
+});
+
+test("waiting for a start keeps typing and prevents a second dispatch", () => {
+  const p = page();
+  p.$("#prompt").value = "first";
+  p.click("run");
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  p.$("#prompt").value = "first with changes";
+  p.click("run");
+  p.click("dispatch");
+  assert.equal(p.sent.filter((m) => m.op === "run").length, 1);
+  p.receive({ type: "running" });
+  assert.equal(p.$("#prompt").value, "first with changes");
+});
+
+test("an unrelated error leaves a queued draft alone", () => {
+  const p = page();
+  p.queue();
+  p.$("#prompt").value = "later";
+  p.event("lead", "complete", {});
+  p.receive({ type: "idle", history: [] });
+  p.receive({ type: "error", op: "open", text: "12 terminal limit" });
+  p.receive({ type: "running" });
+  assert.equal(p.$("#prompt").value, "later");
+});
+
+test("refused start restores messages in the order written", () => {
+  const p = page();
+  p.$("#prompt").value = "first";
+  p.click("run");
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  p.receive({ type: "running" });
+  p.$("#prompt").value = "second";
+  p.click("run");
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  p.$("#prompt").value = "third";
+  p.event("host", "blocked");
+  p.receive({ type: "idle", history: [] });
+  assert.equal(p.$("#prompt").value, "first\n\nsecond\n\nthird");
+});
+
+test("loading a snapshot from an active window keeps tasks running", () => {
+  const p = page();
+  const at = (id, tag, meta) => ({ at: 1, id, tag, text: "", meta });
+  p.receive({
+    type: "load", run, live: true,
+    events: [
+      at("lead", "user", run),
+      at("one", "task", { priority: 3 }),
+      at("one", "claim", { account: "a" }),
+    ],
+  });
+  assert.equal(p.read('tasks.get("one").status'), "running");
+  assert.match(p.$("#status").innerHTML, /another window/i);
+  assert.equal(p.read("busy"), false);
+});
+
+test("a refused request keeps its test requirements for review", () => {
+  const p = page();
+  p.$("#prompt").value = "goal";
+  p.$("#mode").value = "code";
+  p.click("run");
+  p.$("#suite").value = "python";
+  p.$("#required").value = "test_a.T.test_one";
+  p.$("#suitepath").value = "suite";
+  p.$("#minimum").value = "2";
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  p.receive({ type: "error", op: "run", text: "Wait for connection checks" });
+  // Emulate the replacement of the dialog's inputs.
+  for (const id of ["suite", "suitepath", "required", "minimum"])
+    p.$("#" + id).value = "";
+  p.click("run");
+  assert.equal(p.$("#suite").value, "python");
+  assert.equal(p.$("#suitepath").value, "suite");
+  assert.equal(p.$("#required").value, "test_a.T.test_one");
+  assert.equal(+p.$("#minimum").value, 2);
+});
+
+test("typing before the start acknowledgement survives", () => {
+  const p = page();
+  p.$("#prompt").value = "goal";
+  p.click("run");
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  p.$("#prompt").value = "new idea";
+  p.receive({ type: "running" });
+  assert.equal(p.$("#prompt").value, "new idea");
+});

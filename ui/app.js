@@ -28,7 +28,11 @@ let info = {},
   serial = 0,
   timer,
   smokeText = "",
-  pending = "",
+  pending = null,
+  starting = false,
+  reviewingQueue = false,
+  retry = null,
+  liveSnapshot = false,
   search = "",
   filter = "all";
 const terms = new Map(),
@@ -138,6 +142,7 @@ function newTerm(run = "", quiet = false) {
   return terms.get(id);
 }
 function reset() {
+  liveSnapshot = false;
   for (const t of tasks.values()) t.el.remove();
   tasks.clear();
   events = [];
@@ -226,7 +231,9 @@ function sidebar() {
     : `${terms.size} terminal${terms.size === 1 ? "" : "s"}  ·  ${profiles.filter((a) => a.online).length} connected`;
   $("#status").innerHTML = busy
     ? pill("running", "Working")
-    : pill(
+    : liveSnapshot
+      ? pill("running", "Running in another window")
+      : pill(
         events.at(-1)?.tag || "idle",
         events.at(-1)?.tag === "blocked"
           ? "Blocked"
@@ -472,6 +479,7 @@ function restore(goal) {
     .join("\n\n");
 }
 function prepare() {
+  if (starting) return;
   if (queued) return toast("One follow-up is already queued.");
   if (!profiles.some((a) => a.online)) return add();
   if (!$("#prompt").value.trim()) {
@@ -480,6 +488,7 @@ function prepare() {
   }
   const coding = $("#mode").value === "code",
     lead = $("#leader").value;
+  reviewingQueue = busy;
   dialog(
     busy ? "Queue a follow-up" : "Review workflow",
     `<p>${coding ? "Edit on an isolated Git branch." : "Inspect sources and write a research record."} Up to 8 tasks, 3 workers at once, 2 attempts and 45 minutes for dispatch.</p><b>Orchestrator · ${esc(account(lead)?.label || "Auto")}</b><h3>Participating profiles</h3>${profiles
@@ -494,12 +503,30 @@ function prepare() {
     "dispatch",
     busy ? "Queue message" : "Start workflow",
   );
-  if (coding)
+  if (coding) {
     $("#suite").onchange = () => {
       $("#declared").hidden = $("#suite").value === "diff";
     };
+    if (retry?.mode === "code" && retry.parent === (active?.run || "")) {
+      $("#suite").value = retry.suite;
+      $("#suitepath").value = retry.suite_path;
+      $("#required").value = retry.required.join("\n");
+      $("#minimum").value = retry.minimum;
+      $("#suite").onchange();
+    }
+  }
+}
+function start(req) {
+  pending = req;
+  starting = true;
+  send("run", req);
 }
 function dispatch() {
+  if (starting) return;
+  if (reviewingQueue && !busy && events.at(-1)?.tag !== "complete") {
+    modal.close();
+    return toast("Follow-up held. Review the blocked run.");
+  }
   const goal = $("#prompt").value.trim(),
     accounts = all(".member:checked").map((el) => el.value),
     suite = $("#suite")?.value || "",
@@ -544,8 +571,7 @@ function dispatch() {
     lead();
     return;
   }
-  pending = goal;
-  send("run", req);
+  start(req);
 }
 function focusPane(id) {
   if (zoom !== id) zoom = "";
@@ -600,7 +626,7 @@ document.addEventListener("click", (e) => {
       show(id);
       break;
     case "load":
-      if (!busy) send("load", { id });
+      if (!busy && !starting) send("load", { id });
       else toast("Finish this run before switching records.");
       break;
     case "terminal":
@@ -760,7 +786,8 @@ window.receive = (m) => {
       reset();
       active = m.run;
       for (const e of m.events) append(e, true);
-      settle();
+      liveSnapshot = !!m.live;
+      if (!liveSnapshot) settle();
       show("lead");
       latest($("#conversation"));
       break;
@@ -768,7 +795,13 @@ window.receive = (m) => {
       last = active;
       reset();
       busy = true;
-      $("#prompt").value = draft;
+      const typed = $("#prompt").value;
+      $("#prompt").value =
+        starting && typed.trim() !== pending.goal
+          ? [draft, typed].filter(Boolean).join("\n\n")
+          : draft;
+      starting = false;
+      retry = null;
       draft = "";
       show("desk");
       $("#conversation").innerHTML =
@@ -796,7 +829,12 @@ window.receive = (m) => {
       if (!active) {
         // The host refused before the run began. The next try continues the same run.
         active = last;
-        restore(pending);
+        retry = pending;
+        if (queued) {
+          restore(queued.goal);
+          queued = null;
+        }
+        if (pending) restore(pending.goal);
         toast(`Not started. ${events.at(-1)?.text || ""}`);
         if (last) send("load", { id: last.run });
       }
@@ -809,8 +847,8 @@ window.receive = (m) => {
         if (events.at(-1)?.tag === "complete") {
           // The host can refuse the run. The text leaves the box when it starts.
           draft = $("#prompt").value;
-          pending = $("#prompt").value = next.goal;
-          send("run", { ...next, parent: active.run });
+          $("#prompt").value = next.goal;
+          start({ ...next, parent: active.run });
         } else {
           restore(next.goal);
           toast("Follow-up held. Review the blocked run.");
@@ -819,11 +857,13 @@ window.receive = (m) => {
       break;
     case "error":
       toast(m.text);
-      if (draft) {
-        // A queued follow-up was refused. Later text goes back below it.
-        $("#prompt").value = draft;
+      if (starting && (!m.op || m.op === "run")) {
+        starting = false;
+        retry = pending;
+        if ($("#prompt").value.trim() === pending.goal) $("#prompt").value = "";
+        if (draft) restore(draft);
         draft = "";
-        restore(pending);
+        restore(pending.goal);
       }
       break;
   }
