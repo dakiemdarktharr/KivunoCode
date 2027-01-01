@@ -477,6 +477,11 @@ class T(unittest.TestCase):
 "#;
     fs::write(top.join("test_sample.py"), test).unwrap();
     fs::write(tmp.path().join("run.py"), runner).unwrap();
+    fs::write(
+        tmp.path().join("import_watch.py"),
+        include_str!("harness/import_watch.py"),
+    )
+    .unwrap();
     let report = tmp.path().join("report.json");
     let mut child = command("python")
         .arg(tmp.path().join("run.py"))
@@ -1364,4 +1369,168 @@ fn rejected_provider_replies_are_preserved() {
         }
     }
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+fn foreign_import(body: &str) {
+    let test = format!(
+        r#"import importlib.util, pathlib, subprocess, sys, unittest
+from unittest import mock
+class T(unittest.TestCase):
+    def test_old(self):
+        git = ["git","rev-parse","--path-format=absolute","--git-common-dir"]
+        other = pathlib.Path(subprocess.check_output(git, text=True, encoding="utf-8").strip()).parent
+        {body}
+"#
+    );
+    let lab = Lab::new(&[("sample.py", "x = 1\n"), ("test_a.py", &test)]);
+    let goal = edits(json!([{"path":"sample.py","find":"x = 1","replace":"x = 2"}]));
+    lab.rejected(
+        "1",
+        json!({"suite":"python","goal":goal}),
+        "from another checkout",
+    );
+}
+
+#[test]
+fn audit_python_transient_import() {
+    foreign_import(
+        r#"with mock.patch.dict(sys.modules):
+            sys.path.insert(0, str(other))
+            import sample
+            self.assertEqual(sample.x, 1)"#,
+    );
+}
+
+#[test]
+fn audit_python_spec_import() {
+    foreign_import(
+        r#"spec = importlib.util.spec_from_file_location("old", other / "sample.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.x, 1)"#,
+    );
+}
+
+#[test]
+fn audit_python_child_import() {
+    foreign_import(
+        r#"subprocess.run([sys.executable,"-B","-c","import sample; assert sample.x == 1"], cwd=other, check=True)"#,
+    );
+}
+
+#[test]
+fn audit_python_test_case_method() -> Result<()> {
+    let body = case(
+        "    def test_case(self): self.assertTrue(True)\n    def test_value(self): self.test_case = 'fixture'\n",
+    );
+    let lab = Lab::new(&[("test_a.py", &body)]);
+    lab.run(
+        "1",
+        json!({"suite":"python","required":["test_a.T.test_case","test_a.T.test_value"]}),
+    )
+}
+
+#[test]
+fn audit_node_before_exit() {
+    let body = r#"const {test} = require("node:test");
+test("one", () => {});
+test("two", () => new Promise(() => {}));
+process.once("beforeExit", () => process.exit(0));
+test("bad", () => { throw Error(); });
+"#;
+    let lab = Lab::new(&[("pending/main.cjs", body)]);
+    lab.rejected(
+        "1",
+        json!({"suite":"node","suite_path":"pending"}),
+        "did not finish: pending/main.cjs",
+    );
+}
+
+#[test]
+fn audit_node_hidden_failure() {
+    let lab = Lab::new(&[
+        ("hidden/x.cjs", "require('node:test')('ok', () => {});\n"),
+        (
+            "hidden/.bad.js",
+            "require('node:test')('bad', () => {throw Error()});\n",
+        ),
+    ]);
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"node","suite_path":"hidden"}),
+        "1 failed",
+    );
+    assert_eq!(counts["passed"], 1);
+}
+
+#[test]
+fn audit_node_braces() -> Result<()> {
+    let lab = Lab::new(&[(
+        "checks/{aa,bb}/x.cjs",
+        "require('node:test')('one', () => {});\n",
+    )]);
+    let request = json!({
+        "suite":"node", "suite_path":"checks/{aa,bb}",
+        "required":["checks/{aa,bb}/x.cjs > one"]
+    });
+    lab.run("1", request)
+}
+
+#[test]
+fn audit_node_first_column() -> Result<()> {
+    let lab = Lab::new(&[(
+        "single/x.mjs",
+        "test(import.meta.filename,()=>{}); import test from 'node:test';\n",
+    )]);
+    lab.run("1", json!({"suite":"node","suite_path":"single"}))?;
+    assert_eq!(lab.counts("1")["passed"], 1);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn audit_node_junction_alias() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let real = tmp.path().join("real");
+    let alias = tmp.path().join("alias");
+    fs::create_dir_all(real.join("checks"))?;
+    fs::write(real.join("checks/a.js"), "")?;
+    let link = command("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&alias, &real])
+        .output()?;
+    assert!(link.status.success());
+    fs::write(
+        real.join("reporter.mjs"),
+        include_str!("harness/node_reporter.mjs"),
+    )?;
+    let script = r#"
+        import report from './reporter.mjs';
+        const data = { name:'one', file:process.argv[1], nesting:0, line:2 };
+        for await (const result of report([{type:'test:pass',data}])) process.stdout.write(result);
+    "#;
+    let out = command("node")
+        .current_dir(&real)
+        .args(["--input-type=module", "-e", script])
+        .arg(alias.join("checks/a.js"))
+        .output()?;
+    assert!(out.status.success());
+    let report: V = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["outcomes"], json!({"checks/a.js > one":"passed"}));
+    Ok(())
+}
+
+#[test]
+fn audit_overlapping_matches_are_ambiguous() -> Result<()> {
+    let lab = Lab::new(&[("a.txt", "aaa")]);
+    let goal = edits(json!([{"path":"a.txt","find":"aa","replace":"X"}]));
+    let error = lab
+        .run("1", json!({"suite":"diff","goal":goal}))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Expected one matching block"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(lab.base().join("1/work/a.txt"))?, "aaa");
+    Ok(())
 }

@@ -154,7 +154,11 @@ impl Host {
             }
             "write" => {
                 if let Some(s) = self.shells.get(&id) {
-                    s.write(string(&v["text"]));
+                    if let Some(bytes) = v["bytes"].as_str() {
+                        s.write_bytes(BASE64_STANDARD.decode(bytes)?);
+                    } else {
+                        s.write(string(&v["text"]));
+                    }
                 }
             }
             "resize" => {
@@ -389,8 +393,9 @@ fn start() -> Result<()> {
                 }
                 _ => {
                     let op = string(&v["op"]);
+                    let id = string(&v["id"]);
                     if let Err(e) = host.handle(v) {
-                        ui(json!({"type":"error","op":op,"text":e.to_string()}));
+                        ui(json!({"type":"error","op":op,"id":id,"text":e.to_string()}));
                     }
                 }
             },

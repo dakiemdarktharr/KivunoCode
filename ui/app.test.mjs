@@ -57,7 +57,9 @@ function page() {
     rows = 24;
     loadAddon() {}
     open() {}
-    onData() {}
+    onData(f) { this.data = f; }
+    onBinary(f) { this.binary = f; }
+    dispose() {}
     onResize() {}
     attachCustomKeyEventHandler() {}
     focus() {
@@ -73,7 +75,9 @@ function page() {
     icons: {},
     Terminal,
     FitAddon: { FitAddon: class { fit() {} } },
-    ResizeObserver: class { observe() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    TextDecoder,
+    btoa,
     document: {
       querySelector: (s) => root.querySelector(s),
       querySelectorAll: (s) => (s === ".member:checked" ? [{ value: "a" }] : []),
@@ -440,4 +444,59 @@ test("typing before the start acknowledgement survives", () => {
   p.$("#prompt").value = "new idea";
   p.receive({ type: "running" });
   assert.equal(p.$("#prompt").value, "new idea");
+});
+
+test("failed terminal opens release their own slots", () => {
+  const p = page();
+  for (let i = 0; i < 11; i++) {
+    p.click("terminal", "1");
+    p.receive({ type: "error", op: "open", id: p.sent.at(-1).id, text: "Folder missing" });
+  }
+  p.sent.length = 0;
+  p.click("terminal", "");
+  assert.equal(p.sent.at(-1)?.op, "open");
+  assert.equal(p.read("terms.size"), 2);
+  assert.equal(p.read('terms.has("shell.1")'), true);
+});
+
+test("a UTF-8 continuation byte at the packet boundary survives xterm", async () => {
+  const p = page();
+  const { Terminal } = (await import("../vendor/xterm.js")).default;
+  const terminal = new Terminal();
+  try {
+    for (const chunk of [[0x41, 0xe2, 0x80], [0x93, 0x42]]) {
+      p.receive({type:"pty", id:"shell.1", bytes:Buffer.from(chunk).toString("base64")});
+    }
+    for (const { data } of p.written)
+      await new Promise((resolve) => terminal.write(data, resolve));
+    assert.equal(terminal.buffer.active.getLine(0).translateToString(true), "A–B");
+  } finally {
+    terminal.dispose();
+  }
+});
+
+test("the terminal sends VT200 bytes unchanged as well as SGR text", () => {
+  const p = page();
+  const term = p.read('terms.get("shell.1").term');
+  const bytes = Buffer.from([27, 91, 77, 32, 34, 200]);
+  term.binary?.(bytes.toString("latin1"));
+  assert.deepEqual(p.sent.at(-1), {op:"write", id:"shell.1", bytes:bytes.toString("base64")});
+  term.data("\x1b[<0;2;2M");
+  assert.equal(p.sent.at(-1).text, "\x1b[<0;2;2M");
+});
+
+test("a fractional test minimum cannot start a run", () => {
+  const p = page();
+  p.$("#prompt").value = "goal";
+  p.$("#mode").value = "code";
+  p.click("run");
+  p.$("#suite").value = "python";
+  p.$("#minimum").value = "1.9";
+  p.$("#consent").checked = true;
+  p.click("dispatch");
+  assert.equal(p.sent.some((m) => m.op === "run"), false);
+  assert.match(p.$("#warn").textContent, /integer/i);
+  p.$("#minimum").value = "2";
+  p.click("dispatch");
+  assert.equal(p.sent.at(-1).minimum, 2);
 });

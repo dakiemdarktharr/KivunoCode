@@ -85,7 +85,7 @@ impl Flow {
 
 pub struct Shell {
     master: Box<dyn MasterPty + Send>,
-    input: Sender<String>,
+    input: Sender<Vec<u8>>,
     child: Box<dyn ChildKiller + Send + Sync>,
     flow: Arc<Flow>,
 }
@@ -123,10 +123,10 @@ impl Shell {
         let mut writer = p.master.take_writer()?;
         // A shell that waits for the page takes no input. The window must not wait with it,
         // since it also passes on what the page has drawn.
-        let (input, text) = channel::<String>();
+        let (input, packets) = channel::<Vec<u8>>();
         thread::spawn(move || {
-            for text in text {
-                if writer.write_all(text.as_bytes()).is_err() {
+            for bytes in packets {
+                if writer.write_all(&bytes).is_err() {
                     break;
                 }
             }
@@ -153,8 +153,11 @@ impl Shell {
         })
     }
     pub fn write(&self, text: String) {
+        self.write_bytes(text.into_bytes());
+    }
+    pub fn write_bytes(&self, bytes: Vec<u8>) {
         // The shell can have ended, which the pane shows.
-        let _ = self.input.send(text);
+        let _ = self.input.send(bytes);
     }
     pub fn resize(&self, v: &V) -> Result<()> {
         self.master.resize(size(v))

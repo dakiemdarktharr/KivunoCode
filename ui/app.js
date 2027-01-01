@@ -109,7 +109,7 @@ function newTerm(run = "", quiet = false) {
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   term.open(el.lastElementChild);
-  terms.set(id, { term, fit, el, title, run });
+  terms.set(id, { term, fit, el, title, run, decoder: new TextDecoder() });
   if (quiet) {
     focus ||= id;
     sidebar();
@@ -122,6 +122,7 @@ function newTerm(run = "", quiet = false) {
   fit.fit();
   send("open", { id, run, cols: term.cols, rows: term.rows });
   term.onData((text) => send("write", { id, text }));
+  term.onBinary((bytes) => send("write", { id, bytes: btoa(bytes) }));
   term.onResize((dim) => send("resize", { id, ...dim }));
   term.attachCustomKeyEventHandler(
     (e) =>
@@ -140,6 +141,17 @@ function newTerm(run = "", quiet = false) {
   if (info.smoke)
     send("write", { id, text: "Write-Output ('KIVUNO' + '_OK')\r" });
   return terms.get(id);
+}
+function removeTerm(id) {
+  const t = terms.get(id);
+  if (!t) return false;
+  t.term.dispose();
+  t.obs.disconnect();
+  t.el.remove();
+  terms.delete(id);
+  if (zoom === id) zoom = "";
+  if (focus === id) focus = terms.keys().next().value || "";
+  return true;
 }
 function reset() {
   liveSnapshot = false;
@@ -530,8 +542,11 @@ function dispatch() {
   const goal = $("#prompt").value.trim(),
     accounts = all(".member:checked").map((el) => el.value),
     suite = $("#suite")?.value || "",
-    push = !!$("#push")?.checked;
+    push = !!$("#push")?.checked,
+    minimum = suite && suite !== "diff" ? Number($("#minimum").value) : 1,
+    invalidMinimum = !Number.isSafeInteger(minimum) || minimum < 1;
   if (
+    invalidMinimum ||
     !accounts.length ||
     !$("#consent").checked ||
     (push && suite === "diff")
@@ -543,8 +558,9 @@ function dispatch() {
       e.className = "bad";
       modal.append(e);
     }
-    e.textContent =
-      "Choose a profile, confirm the limits and select tests for push.";
+    e.textContent = invalidMinimum
+      ? "Fewest passing tests must be a positive integer."
+      : "Choose a profile, confirm the limits and select tests for push.";
     return;
   }
   const req = {
@@ -556,7 +572,7 @@ function dispatch() {
       .split("\n")
       .map((s) => s.trim())
       .filter(Boolean),
-    minimum: Math.max(1, Math.floor(+$("#minimum")?.value) || 1),
+    minimum,
     confirmed: true,
     approve_push: push,
     repo: push ? info.repo : "",
@@ -652,15 +668,8 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "close": {
-      const t = terms.get(id);
-      if (!t) break;
-      t.term.dispose();
-      t.obs.disconnect();
-      t.el.remove();
-      terms.delete(id);
+      if (!removeTerm(id)) break;
       send("close", { id });
-      zoom = "";
-      focus = terms.keys().next().value || "";
       if (!terms.size && !tasks.size) newTerm();
       else show("desk");
       break;
@@ -750,10 +759,15 @@ window.receive = (m) => {
       break;
     case "pty": {
       const bytes = Uint8Array.from(atob(m.bytes), (c) => c.charCodeAt(0));
-      // The shell waits for this answer when it prints faster than the pane draws.
-      terms.get(m.id)?.term.write(bytes, () => send("drawn", { id: m.id }));
+      const t = terms.get(m.id);
+      if (!t) break;
+      // Decode per shell. A packet may end inside a multi-byte character.
+      const text = t.decoder.decode(bytes, { stream: true });
+      const drawn = () => send("drawn", { id: m.id });
+      if (text) t.term.write(text, drawn);
+      else drawn();
       if (info.smoke) {
-        smokeText += new TextDecoder().decode(bytes);
+        smokeText += text;
         if (
           smokeText.includes("KIVUNO_OK") &&
           $("#sessions button") &&
@@ -769,7 +783,7 @@ window.receive = (m) => {
     }
     case "exit": {
       const t = terms.get(m.id);
-      if (t) t.term.write("\r\n[Shell exited]\r\n");
+      if (t) t.term.write(t.decoder.decode() + "\r\n[Shell exited]\r\n");
       break;
     }
     case "profiles":
@@ -856,6 +870,10 @@ window.receive = (m) => {
       }
       break;
     case "error":
+      if (m.op === "open" && removeTerm(m.id)) {
+        sidebar();
+        layout();
+      }
       toast(m.text);
       if (starting && (!m.op || m.op === "run")) {
         starting = false;

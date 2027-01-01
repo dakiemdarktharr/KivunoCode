@@ -9,6 +9,12 @@ const { isMainThread } = require("node:worker_threads");
 let finished = false;
 if (process.env.NODE_TEST_CONTEXT && isMainThread) {
   process.on("beforeExit", () => (finished = true));
+  // A later beforeExit listener can force termination while tests are pending.
+  const exit = process.exit;
+  process.exit = function (...args) {
+    finished = false;
+    return exit.apply(this, args);
+  };
   process.on("exit", () => {
     const file = process.argv[1];
     if (finished || !file) return;

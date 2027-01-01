@@ -9,15 +9,26 @@ const RANK = ["passed", "expected_failure", "skipped", "failed", "error"];
 
 export default async function* report(events) {
   const outcomes = new Map();
-  const empty = [];
+  const possibleWrappers = [];
+  const tested = new Set();
   const stack = [];
   const cwd = process.cwd();
+  // Normalize both sides. Node may use either the junction or its target,
+  // and the host may give the working directory a short Windows name.
   const real = fs.realpathSync.native(cwd);
+  const paths = new Map();
   const name = (file) => {
-    // Node reports real paths, and the run folder can be reached through a junction.
-    const within = path.relative(real, file);
-    const inside = !within.startsWith("..") && !path.isAbsolute(within);
-    return (inside ? within : path.relative(cwd, file)).replaceAll("\\", "/");
+    if (paths.has(file)) return paths.get(file);
+    let relative;
+    try {
+      relative = path.relative(real, fs.realpathSync.native(file));
+    } catch {
+      // Synthetic locations and files that disappeared during the run.
+      relative = path.relative(cwd, file);
+    }
+    const result = relative.replaceAll("\\", "/");
+    paths.set(file, result);
+    return result;
   };
   const note = (id, outcome) => {
     const old = outcomes.get(id) ?? outcome;
@@ -27,6 +38,8 @@ export default async function* report(events) {
     );
   };
   for await (const { type, data } of events) {
+    if (type === "test:summary" && data.file && data.counts?.tests > 0)
+      tested.add(name(data.file));
     if (type === "test:start") {
       stack.length = data.nesting;
       stack.push({ name: data.name, children: 0, passed: 0 });
@@ -39,7 +52,7 @@ export default async function* report(events) {
     const wrapper =
       data.nesting === 0 &&
       data.file &&
-      // A test can have the name of its file, but not at the start of it.
+      // A file wrapper and a real test can share this location and name.
       (data.line ?? 1) === 1 &&
       (data.column ?? 1) === 1 &&
       name(path.resolve(data.name)) === file;
@@ -61,7 +74,7 @@ export default async function* report(events) {
       outcome = "expected_failure";
     else if (wrapper) {
       // Node reports a file without any test() call as one passing test.
-      if (outcome === "passed") empty.push(file);
+      if (outcome === "passed") possibleWrappers.push([file, data.name, node]);
       else if (failure !== "subtestsFailed") note(file, "error");
       continue;
     } else if (outcome === "passed" && node.children && !node.passed)
@@ -78,6 +91,13 @@ export default async function* report(events) {
       continue;
     const names = stack.slice(0, data.nesting).map((n) => n.name);
     note([file, ...names, data.name].join(" > "), outcome);
+  }
+  // The per-file summary distinguishes a test declared at line 1, column 1
+  // from a file that Node considered successful without running any tests.
+  const empty = [];
+  for (const [file, title, node] of possibleWrappers) {
+    if (!tested.has(file)) empty.push(file);
+    else note([file, title].join(" > "), node.children && !node.passed ? "skipped" : "passed");
   }
   // Written by node_exit.cjs in this folder.
   const here = path.dirname(fileURLToPath(import.meta.url));

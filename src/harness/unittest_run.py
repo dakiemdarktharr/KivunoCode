@@ -9,6 +9,8 @@ import os
 import sys
 import unittest
 
+from import_watch import counterpart, watch
+
 # The worst outcome stands when subtests or fixtures report more than one.
 RANK = ("passed", "expected_failure", "skipped", "failed", "error")
 
@@ -18,7 +20,9 @@ class Outcomes(unittest.TextTestResult):
     skipped_groups = []
 
     def note(self, test, outcome):
-        key = getattr(test, "test_case", test).id()
+        # A normal TestCase can itself have a method named test_case.
+        parent = test.test_case if isinstance(test, unittest.case._SubTest) else test
+        key = parent.id()
         self.seen[key] = max(self.seen.get(key, outcome), outcome, key=RANK.index)
 
     def addSuccess(self, test):
@@ -81,23 +85,6 @@ class Runner(unittest.TextTestRunner):
         return result
 
 
-def real(path):
-    return os.path.normcase(os.path.realpath(path))
-
-
-def counterpart(path, top, others):
-    """The name in the tested tree `top` of a path in another checkout, if it exists there."""
-    path = real(path)
-    if path == real(top) or path.startswith(real(top) + os.sep):
-        return None
-    for other in map(real, others):
-        name = os.path.relpath(path, other) if (path + os.sep).startswith(other + os.sep) else None
-        # A virtual environment in the original checkout has no counterpart.
-        if name and os.path.exists(os.path.join(top, name)):
-            return name
-    return None
-
-
 def redirect(top, others):
     """Import project code from the tested tree, also in the processes that tests start.
 
@@ -139,6 +126,33 @@ def strays(top, others):
             yield name.replace(os.sep, "/")
 
 
+def track_imports(here, spec):
+    marker = os.path.join(here, "foreign-import.txt")
+    if not spec["others"]:
+        return marker
+    args = (spec["top"], spec["others"], marker)
+    watch(*args)
+    # Normal Python children process sitecustomize before running the script.
+    # Limit the extra path to this invocation. Let the project's own startup
+    # hook run too, without leaving the host folder on the child import path.
+    startup = os.path.join(here, "startup")
+    os.mkdir(startup)
+    helper = os.path.join(here, "import_watch.py")
+    with open(os.path.join(startup, "sitecustomize.py"), "x", encoding="utf-8") as f:
+        f.write(f"""import importlib.machinery, os, runpy, sys
+runpy.run_path({helper!r})["watch"](*{args!r})
+sys.path[:] = [p for p in sys.path if os.path.normcase(os.path.abspath(p)) != os.path.normcase({startup!r})]
+original = importlib.machinery.PathFinder.find_spec("sitecustomize")
+if original and original.loader:
+    __file__ = original.origin
+    __spec__ = original
+    original.loader.exec_module(sys.modules[__name__])
+""")
+    inherited = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = startup + (os.pathsep + inherited if inherited else "")
+    return marker
+
+
 def main():
     spec = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     # The host reads the log as UTF-8. Child processes keep the system encoding.
@@ -148,18 +162,23 @@ def main():
     # `python -m unittest` puts the working directory first, not this script's folder.
     sys.path[:] = [os.getcwd()] + [p for p in sys.path if os.path.abspath(p) != here]
     redirect(spec["top"], spec["others"])
+    marker = track_imports(here, spec)
     done = unittest.main(
         module=None,
         argv=["python -m unittest", "discover", "-s", spec["path"], "-v"],
         testRunner=Runner,
         exit=False,
     )
+    foreign = set(strays(spec["top"], spec["others"]))
+    if os.path.exists(marker):
+        with open(marker, encoding="utf-8") as f:
+            foreign.add(f.read())
     report = {
         "runner": "Python " + sys.version.split()[0],
         "discovered": Runner.discovered,
         "outcomes": Outcomes.seen,
         "unfinished": [i for i in Runner.discovered if i not in Outcomes.seen],
-        "strays": sorted(strays(spec["top"], spec["others"])),
+        "strays": sorted(foreign),
     }
     with open(spec["report"], "x", encoding="utf-8") as f:
         json.dump(report, f)

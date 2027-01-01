@@ -248,8 +248,10 @@ pub fn proposed(root: &Path, edits: &[Edit], seen: &Changes) -> Result<Edited> {
             } else {
                 (lf(&e.find), lf(&e.replace))
             };
+            let normalized = lf(content);
+            let needle = lf(&find);
             ensure!(
-                content.contains(&find) && lf(content).matches(&lf(&find)).count() == 1,
+                content.contains(&find) && normalized.find(&needle) == normalized.rfind(&needle),
                 "Expected one matching block in {path}"
             );
             *content = content.replacen(&find, &replace, 1);

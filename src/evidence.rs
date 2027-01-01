@@ -84,7 +84,9 @@ impl Suite {
             ("diff", _) => "git diff --cached --check".into(),
             ("python", p) => format!("python -B -m unittest discover -s {p} -v"),
             ("node", ".") => "node --test".into(),
-            ("node", p) => format!("node --test \"{p}/**/*.{{js,cjs,mjs}}\""),
+            ("node", p) => {
+                format!("node --require node_exit.cjs node_folder.mjs \"{p}\" report.json")
+            }
             (_, ".") => format!("cargo test{locked} --offline"),
             (_, p) => format!("cargo test{locked} --offline --manifest-path {p}/Cargo.toml"),
         }
@@ -505,32 +507,30 @@ fn prepare(
         "python" => {
             let runner = bay.join("unittest_run.py");
             fs::write(&runner, include_str!("harness/unittest_run.py"))?;
+            fs::write(
+                bay.join("import_watch.py"),
+                include_str!("harness/import_watch.py"),
+            )?;
             c.arg("-B").arg(runner);
         }
         "node" => {
             let reporter = bay.join("node_reporter.mjs");
             fs::write(&reporter, include_str!("harness/node_reporter.mjs"))?;
-            let url = url::Url::from_file_path(&reporter)
-                .map_err(|_| anyhow::anyhow!("Invalid run folder"))?;
-            let mut target = std::ffi::OsString::from("--test-reporter-destination=");
-            target.push(report);
             let preload = bay.join("node_exit.cjs");
             fs::write(&preload, include_str!("harness/node_exit.cjs"))?;
-            c.arg("--require")
-                .arg(preload)
-                .arg("--test")
-                .arg(format!("--test-reporter={url}"))
-                .arg(target);
-            if suite.path != "." {
-                // A folder such as `[id]` is a name, not a pattern.
-                let mut folder = String::new();
-                for ch in suite.path.chars() {
-                    match ch {
-                        '[' | ']' | '{' | '}' | '(' | ')' => folder.extend(['[', ch, ']']),
-                        _ => folder.push(ch),
-                    }
-                }
-                c.arg(format!("{folder}/**/*.{{js,cjs,mjs}}"));
+            c.arg("--require").arg(preload);
+            if suite.path == "." {
+                let url = url::Url::from_file_path(&reporter)
+                    .map_err(|_| anyhow::anyhow!("Invalid run folder"))?;
+                let mut target = std::ffi::OsString::from("--test-reporter-destination=");
+                target.push(report);
+                c.arg("--test")
+                    .arg(format!("--test-reporter={url}"))
+                    .arg(target);
+            } else {
+                let runner = bay.join("node_folder.mjs");
+                fs::write(&runner, include_str!("harness/node_folder.mjs"))?;
+                c.arg(runner).arg(&suite.path).arg(report);
             }
         }
         "cargo" => {
