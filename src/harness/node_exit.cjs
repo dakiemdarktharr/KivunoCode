@@ -12,9 +12,12 @@ function mentionsTests(source) {
   const comments = /\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?\*\//;
   const strings = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'/;
   const templates = /\x60(?:\\[\s\S]|[^\x60\\$]|\$(?!\{))*\x60/;
-  // Distinguish common regex literals and numeric division from comments.
+  // Distinguish common regex literals and division from comments.
   const pattern = /[=(:,;]\s*\/(?![/*])(?:\\.|[^\[\\/\r\n]|\[(?:\\.|[^\]\\\r\n])*\])+\//;
-  const division = /\d\s*\/(?![/*])/;
+  // A variable can end an operand. A keyword such as "return" can
+  // introduce a regex instead, so keep the conservative fallback there.
+  const division = /(?:\d|\b[\w$]+)\s*\/(?![/*])/;
+  const beforeExpression = /^(?:return|throw|yield|await|case|delete|void|typeof|new|in|of|instanceof|extends|default|else|do|break|continue|debugger)\b/;
   const tokens = new RegExp(
     [comments, strings, templates, pattern, division, /node:test|[\/\x60]/]
       .map((part) => part.source)
@@ -25,7 +28,8 @@ function mentionsTests(source) {
     const token = match[0];
     // A slash might open a regular expression, and templates can nest.
     // Preserve the conservative check where comment boundaries are unclear.
-    if (token.length === 1) return source.includes("node:test", match.index);
+    if (token.length === 1 || beforeExpression.test(token))
+      return source.includes("node:test", match.index);
     if (!token.startsWith("/") && token.includes("node:test")) return true;
   }
   return false;

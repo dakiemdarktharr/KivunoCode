@@ -316,6 +316,14 @@ fn node_early_exit() -> Result<()> {
             "pattern",
             format!("const re = /[/*]/; process.exit(0); {head}{bad} /* end */"),
         ),
+        (
+            "return_pattern",
+            format!("function f() {{ return /b[/*]/; }} process.exit(0); {head}{bad} /* end */"),
+        ),
+        (
+            "ratio",
+            format!("const a=3,b=2; const c=a/b; // node:test\nprocess.exit(0); {head}{bad}"),
+        ),
     ] {
         let file = format!("checks/{name}.js");
         let lab = Lab::new(&[good, (&file, &text)]);
@@ -1923,4 +1931,157 @@ fn node_helper_comments_are_not_tests() -> Result<()> {
     )?;
     assert_eq!(lab.counts("1")["passed"], 1);
     Ok(())
+}
+
+fn relocated_python_module(body: &str) -> Result<()> {
+    let test = format!(
+        r#"import pathlib, subprocess, sys, unittest
+class T(unittest.TestCase):
+    def test_old(self):
+        git = ["git","rev-parse","--path-format=absolute","--git-common-dir"]
+        other = pathlib.Path(subprocess.check_output(git, text=True, encoding="utf-8").strip()).parents[1] / "legacy"
+        {body}
+"#
+    );
+    let lab = Lab::new(&[("sample.py", "x = 1\n"), ("test_a.py", &test)]);
+    let root = lab.root();
+    let legacy = lab.base().join("legacy");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "legacy",
+            legacy.to_str().unwrap(),
+            "HEAD",
+        ],
+    )?;
+    fs::create_dir(root.join("src"))?;
+    git(&root, &["mv", "sample.py", "src/sample.py"])?;
+    fs::write(root.join("src/sample.py"), "x = 2\n")?;
+    git(&root, &["commit", "-am", "move module"])?;
+    let counts = lab.rejected(
+        "1",
+        json!({"suite":"python","required":["test_a.T.test_old"]}),
+        "from another checkout",
+    );
+    assert_eq!(counts["passed"], 1);
+    Ok(())
+}
+
+#[test]
+fn python_relocated_module_in_other_tree() -> Result<()> {
+    relocated_python_module(
+        r#"sys.path.insert(0, str(other))
+        import sample
+        self.assertEqual(sample.x, 1)"#,
+    )
+}
+
+#[test]
+fn python_relocated_child_module_in_other_tree() -> Result<()> {
+    relocated_python_module(
+        r#"subprocess.run([sys.executable,"-B","-c","import sample; assert sample.x == 1"], cwd=other, check=True)"#,
+    )
+}
+
+#[test]
+fn python_relocated_unwatched_script_in_other_tree() -> Result<()> {
+    relocated_python_module(
+        r#"subprocess.run([sys.executable,"-B",other / "sample.py"], env={"APP_MODE":"test"}, check=True)"#,
+    )
+}
+
+#[test]
+fn python_dependency_in_original_virtual_environment() -> Result<()> {
+    let test = r#"import pathlib, subprocess, sys, unittest
+class T(unittest.TestCase):
+    def test_lib(self):
+        git = ["git","rev-parse","--path-format=absolute","--git-common-dir"]
+        env = pathlib.Path(subprocess.check_output(git, text=True, encoding="utf-8").strip()).parent / "tools" / "runtime"
+        libs = env / "Lib" / "site-packages"
+        sys.path.insert(0, str(libs))
+        import fixture_dependency
+        self.assertEqual(fixture_dependency.value, 123)
+        code = "import fixture_dependency; assert fixture_dependency.value == 123"
+        subprocess.run([sys.executable,"-B","-c",code], env={"PYTHONPATH":str(libs)}, check=True)
+"#;
+    let lab = Lab::new(&[(".gitignore", "tools/runtime/\n"), ("test_a.py", test)]);
+    let env = lab.root().join("tools/runtime");
+    assert!(
+        command("python")
+            .args(["-B", "-m", "venv", "--without-pip"])
+            .arg(&env)
+            .status()?
+            .success()
+    );
+    fs::write(
+        env.join("Lib/site-packages/fixture_dependency.py"),
+        "value = 123\n",
+    )?;
+    lab.run(
+        "1",
+        json!({"suite":"python","required":["test_a.T.test_lib"]}),
+    )
+}
+
+#[test]
+fn node_division_before_helper_comment() -> Result<()> {
+    let lab = Lab::new(&[
+        ("extra/good.cjs", "require('node:test')('ok', () => {});\n"),
+        (
+            "extra/ratio.cjs",
+            "const a=3,b=2; const c=a / b; // helper for node:test\nprocess.exit(0);\n",
+        ),
+        (
+            "extra/member.js",
+            "const o={x:2,y:3}; const n=o.x/o.y; /* node:test */ process.exit(0);\n",
+        ),
+    ]);
+    lab.run(
+        "1",
+        json!({"suite":"node","suite_path":"extra","required":["extra/good.cjs > ok"]}),
+    )?;
+    assert_eq!(lab.counts("1")["passed"], 1);
+    Ok(())
+}
+
+#[test]
+fn checkout_cannot_hide_untracked_tests() -> Result<()> {
+    let lab = Lab::new(&[("test_one.py", &case(PASS))]);
+    git(&lab.root(), &["config", "status.showUntrackedFiles", "no"])?;
+    fs::write(
+        lab.root().join("test_local.py"),
+        case("    def test_local(self): self.fail()\n"),
+    )?;
+    let error = lab.run("1", json!({"suite":"python"})).unwrap_err();
+    assert!(error.to_string().contains("Commit or stash"), "{error}");
+    assert!(!lab.base().join("1/work").exists());
+    Ok(())
+}
+
+#[test]
+fn python_config_file_alone_is_not_a_virtual_environment() {
+    let test = r#"import pathlib, subprocess, sys, unittest
+class T(unittest.TestCase):
+    def test_old(self):
+        git = ["git","rev-parse","--path-format=absolute","--git-common-dir"]
+        other = pathlib.Path(subprocess.check_output(git, text=True, encoding="utf-8").strip()).parent
+        sys.path.insert(0, str(other / "example" / "lib"))
+        import part
+        self.assertEqual(part.value, 1)
+"#;
+    let lab = Lab::new(&[
+        ("example/pyvenv.cfg", "# example only\n"),
+        ("example/lib/part.py", "value = 1\n"),
+        ("test_a.py", test),
+    ]);
+    let goal =
+        edits(json!([{"path":"example/lib/part.py","find":"value = 1","replace":"value = 2"}]));
+    lab.rejected(
+        "1",
+        json!({"suite":"python","goal":goal}),
+        "from another checkout",
+    );
 }

@@ -144,7 +144,7 @@ def strays(top, others):
             file = vars(module).get("__file__")
         else:
             file = getattr(module, "__file__", None)
-        name = counterpart(file, top, others) if isinstance(file, str) else None
+        name = project_path(file, top, others) if isinstance(file, str) else None
         if name:
             yield name.replace(os.sep, "/")
 
@@ -216,5 +216,7 @@ if __name__ == "__main__":
     # Keep the project's import_watch name available for its own modules.
     import runpy
     helper = runpy.run_path(os.path.join(os.path.dirname(__file__), "import_watch.py"))
-    counterpart, watch = helper["counterpart"], helper["watch"]
+    counterpart = helper["counterpart"]
+    project_path = helper["project_path"]
+    watch = helper["watch"]
     main()

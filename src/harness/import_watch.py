@@ -9,17 +9,37 @@ def real(path):
     return os.path.normcase(os.path.realpath(path))
 
 
-def counterpart(path, top, others):
-    """The name in the tested tree `top` of a path in another checkout, if it exists there."""
+def project_path(path, top, others):
+    """Find code from a different checkout, including files moved or removed here."""
     path = real(path)
-    if path == real(top) or path.startswith(real(top) + os.sep):
+    top = real(top)
+    if path == top or path.startswith(top + os.sep):
         return None
     for other in map(real, others):
-        name = os.path.relpath(path, other) if (path + os.sep).startswith(other + os.sep) else None
-        # A virtual environment in the original checkout has no counterpart.
-        if name and os.path.exists(os.path.join(top, name)):
-            return name
+        if path != other and not path.startswith(other + os.sep):
+            continue
+        name = os.path.relpath(path, other)
+        # A venv can live inside the original checkout. Check its actual
+        # layout and marker, not the name the user chose for the folder.
+        folder = other
+        interpreter = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+        for part in name.split(os.sep):
+            if (
+                part.lower() in ("lib", "lib64", "scripts", "bin")
+                and os.path.isfile(os.path.join(folder, "pyvenv.cfg"))
+                and os.path.isfile(os.path.join(folder, *interpreter))
+                and not os.path.exists(os.path.join(top, name))
+            ):
+                return None
+            folder = os.path.join(folder, part)
+        return name
     return None
+
+
+def counterpart(path, top, others):
+    """Redirect only paths that also exist in the tested checkout."""
+    name = project_path(path, top, others)
+    return name if name and os.path.exists(os.path.join(top, name)) else None
 
 
 def unverified_child(args, startup, top, others):
@@ -69,7 +89,7 @@ def unverified_child(args, startup, top, others):
     locations = [cwd, *(os.path.join(cwd, p) for p in paths if p)]
     if script:
         locations.append(os.path.join(cwd, script))
-    return any(counterpart(path, top, others) for path in locations)
+    return any(project_path(path, top, others) for path in locations)
 
 
 def watch(top, others, marker):
@@ -90,7 +110,7 @@ def watch(top, others, marker):
         if not os.path.isabs(file) or file in seen:
             return
         seen.add(file)
-        name = counterpart(file, top, others)
+        name = project_path(file, top, others)
         if name:
             # One counterexample from any interpreter disqualifies the run.
             try:

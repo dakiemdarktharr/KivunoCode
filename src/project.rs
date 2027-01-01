@@ -83,7 +83,7 @@ pub fn records(base: &Path, root: &Path) -> PathBuf {
 /// be below the top of the repository.
 pub fn worktree(root: &Path, dir: &Path, branch: &str) -> Result<PathBuf> {
     ensure!(
-        git(root, &["status", "--porcelain"])?.is_empty(),
+        git(root, &["status", "--porcelain", "--untracked-files=all"])?.is_empty(),
         "Commit or stash changes first. Code starts from a clean Git HEAD."
     );
     let mut prefix = git(root, &["rev-parse", "--show-prefix"])?;
